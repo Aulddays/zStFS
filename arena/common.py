@@ -2,6 +2,9 @@ import tqdm as _tqdm
 import logging
 import os
 import concurrent.futures
+import threading
+import sys
+import traceback
 from contextlib import contextmanager
 from dotenv import load_dotenv
 import httpx
@@ -85,16 +88,32 @@ def safe_call(func, *args, safe_call_timeout=600, **kwargs):
             logging.warning(f"{func.__name__} failed: {e}")
             return None
 
-    try:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-            future = executor.submit(_run)
-            return future.result(timeout=safe_call_timeout)
-    except concurrent.futures.TimeoutError:
+    result_holder = []
+    exc_holder = []
+
+    def _thread_run():
+        try:
+            result_holder.append(_run())
+        except Exception as e:
+            exc_holder.append(e)
+
+    t = threading.Thread(target=_thread_run, daemon=True, name=f"safe_call-{func.__name__}")
+    t.start()
+    t.join(timeout=safe_call_timeout)
+
+    if t.is_alive():
         logging.warning(f"{func.__name__} timed out after {safe_call_timeout}s")
+        # dump the hung thread's stack for debugging
+        for tid, frame in sys._current_frames().items():
+            if tid == t.ident:
+                stack = ''.join(traceback.format_stack(frame))
+                logging.warning(f"{func.__name__} worker thread stack:\n{stack}")
+                break
         return None
-    except Exception as e:
-        logging.warning(f"{func.__name__} failed: {e}")
+    if exc_holder:
+        logging.warning(f"{func.__name__} failed: {exc_holder[0]}")
         return None
+    return result_holder[0] if result_holder else None
 
 
 def cna_code(code, prefix=None):

@@ -48,7 +48,7 @@ def main(argv):
             logging.info("Progress etf: %s", stats[idx])
 
         idx += 1
-        if stats[idx] is None or stats[idx][2] <= 0.95:
+        if stats[idx] is None or stats[idx][2] <= 0.96:
             symbols = cnof_list()
             common.put_symbols(symbols, "cnof")
             # print(symbols[:5])
@@ -61,7 +61,8 @@ def main(argv):
             break
         logging.info("Progress: %s", stats)
         if (time.time() < tmstart or time.time() > tmstart + 8 * 3600 or
-                all(s[2] > 0.95 for s in stats)):   # all finished
+                all(s[2] > 0.96 for s in stats)):   # all finished
+            logging.info("Finished updating")
             break
         time.sleep(600)
     
