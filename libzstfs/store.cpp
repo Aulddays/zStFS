@@ -189,22 +189,24 @@ bool ActiveBarOrder(const ActiveBar& left, const ActiveBar& right) {
 ActiveStore::ActiveStore(Frequency frequency,
 			const Calendar &calendar,
 			const std::string &market_path,
+			Igniter *igniter,
 			size_t flush_bytes,
-			uint64_t flush_interval_milliseconds)
+			uint32_t flush_interval_seconds)
 		: frequency_(frequency),
 			calendar_(calendar),
 			path_(market_path + "/active.data"),
 			replay_status_(Status::Ok()),
 			flush_bytes_(flush_bytes == 0 ? 1 : flush_bytes),
-			flush_interval_milliseconds_(flush_interval_milliseconds == 0 ? 1 :
-			flush_interval_milliseconds),
 			dirty_bytes_(0),
-			stop_flush_timer_(false)
+			igniter_(igniter),
+			flush_handle_(0)
 {
 	FILE *fp = fopen(path_.c_str(), "rb");
 	if (fp == NULL)
 	{
-		flush_timer_ = std::thread(&ActiveStore::run_flush_timer, this);
+		if (igniter_)
+			flush_handle_ = igniter_->register_task(flush_interval_seconds,
+				[this]() { flush(); });
 		return;
 	}
 	fseek(fp, 0, SEEK_END);
@@ -308,19 +310,14 @@ ActiveStore::ActiveStore(Frequency frequency,
 		remaining -= got;
 	}
 	fclose(fp);
-	flush_timer_ = std::thread(&ActiveStore::run_flush_timer, this);
+	if (igniter_)
+		flush_handle_ = igniter_->register_task(flush_interval_seconds,
+			[this]() { flush(); });
 }
 
 ActiveStore::~ActiveStore() {
-	{
-		// Timer shutdown must be synchronized with the timer thread.
-		std::lock_guard<std::mutex> lock(mutex_);
-		stop_flush_timer_ = true;
-	}
-	flush_condition_.notify_one();
-	if (flush_timer_.joinable()) {
-		flush_timer_.join();
-	}
+	if (igniter_ && flush_handle_ != 0)
+		igniter_->unregister(flush_handle_);
 	flush();
 }
 
@@ -516,19 +513,6 @@ Status ActiveStore::flush() {
 	// This explicit flush must be synchronized with Active mutations and the timer.
 	std::lock_guard<std::mutex> lock(mutex_);
 	return flush_locked();
-}
-
-void ActiveStore::run_flush_timer() {
-	// This timer flush must be synchronized with all foreground Active operations.
-	std::unique_lock<std::mutex> lock(mutex_);
-	while (!stop_flush_timer_) {
-		if (flush_condition_.wait_for(lock,
-			std::chrono::milliseconds(flush_interval_milliseconds_),
-			[this] { return stop_flush_timer_; })) {
-			break;
-		}
-		flush_locked();
-	}
 }
 
 Status ActiveStore::flush_locked() {

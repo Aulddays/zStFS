@@ -9,6 +9,7 @@
 
 #include "zstfs/data.h"
 #include "zstfs/status.h"
+#include "zstfs/igniter.h"
 
 namespace zstfs {
 
@@ -84,18 +85,20 @@ public:
 	History& history(Frequency frequency);
 	const History& history(Frequency frequency) const;
 
+	Markets *markets() { return markets_; }
+	const Markets *markets() const { return markets_; }
+
 private:
 	friend class Markets;
 
-	Market(const std::string& name,
-	       const std::string& path,
-	       const std::string& schedule,
-	       DataFields fields);
+	Market(const std::string& name, const std::string &path,
+		const std::string &schedule, DataFields fields, Markets *markets);
 
 	std::string name_;
 	std::string path_;
 	std::string schedule_;
 	DataFields fields_;
+	Markets *markets_;
 	std::unique_ptr<Calendar> calendar_;
 	std::unique_ptr<Symbols> symbols_;
 	std::unique_ptr<Actions> actions_;
@@ -261,12 +264,13 @@ private:
 	        const std::string& market_path,
 	        const Actions& actions,
 	        const Status& initial_status,
-	        DataFields fields);
+			DataFields fields, Market *market);
 
 	Frequency frequency_;
 	const Calendar& calendar_;
 	const Actions& actions_;
 	DataFields fields_;
+	Market *market_;
 	Status status_;
 	std::string frequency_path_;
 	std::unique_ptr<ActiveStore> active_;
@@ -312,13 +316,21 @@ public:
 	// one does not stop the rest; the overall status is the first error seen.
 	Status seal_all_before(const std::string& today_local, int trading_days_back);
 
+	Igniter *igniter() { return &igniter_; }
+	const Igniter *igniter() const { return &igniter_; }
+
 private:
 	// initialize validates the root path, ensures the markets/ directory
 	// exists, and constructs each Market in the provided list.
 	Status initialize(const std::vector<MarketDef>& markets);
 
 	std::string root_path_;
+
+	// IMPORTANT: igniter_ MUST be declared BEFORE by_name_,
+	// because the destructor of Market will reference igniter_
+	Igniter igniter_;
 	std::map<std::string, std::unique_ptr<Market> > by_name_;
+
 	Status status_;
 };
 

@@ -28,12 +28,11 @@ namespace {
 
 }  // namespace
 
-Market::Market(const std::string& name, const std::string& path,
-	const std::string& schedule, DataFields fields)
+Market::Market(const std::string &name, const std::string &path,
+	const std::string &schedule, DataFields fields, Markets *markets)
 	: name_(name), path_(path), schedule_(schedule), fields_(fields),
-	calendar_(new Calendar(schedule)),
-	symbols_(new Symbols()), actions_(new Actions()), daily_history_(),
-	hourly_history_(), status_(Status::Ok())
+		markets_(markets), calendar_(new Calendar(schedule)),
+		symbols_(new Symbols()), actions_(new Actions()), status_(Status::Ok())
 {
 	bool symbols_created = false;
 	status_ = initialize_storage();
@@ -42,9 +41,9 @@ Market::Market(const std::string& name, const std::string& path,
 	if (status_.ok())
 		status_ = actions_->configure_persistence(path_ + "/actions.bin");
 	daily_history_.reset(new History(Frequency::Daily, *calendar_, path_, *actions_,
-		status_, fields_));
+		status_, fields_, this));
 	hourly_history_.reset(new History(Frequency::Hourly, *calendar_, path_, *actions_,
-		status_, fields_));
+		status_, fields_, this));
 	if (status_.ok())
 	{
 		if (!daily_history_->status().ok())

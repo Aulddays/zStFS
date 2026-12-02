@@ -6,7 +6,6 @@
 
 #pragma once
 
-#include <condition_variable>
 #include <cstddef>
 #include <functional>
 #include <cstdint>
@@ -14,7 +13,6 @@
 #include <mutex>
 #include <set>
 #include <string>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -22,6 +20,7 @@
 #include "zstfs/status.h"
 #include "codec.h"
 #include "calendar.h"
+#include "zstfs/igniter.h"
 
 namespace zstfs {
 
@@ -94,8 +93,9 @@ public:
 	ActiveStore(Frequency frequency,
 	            const Calendar& calendar,
 	            const std::string& market_path,
+	            Igniter *igniter,
 	            size_t flush_bytes = 1024 * 1024,
-	            uint64_t flush_interval_milliseconds = 300 * 1000);
+	            uint32_t flush_interval_seconds = 300);
 	~ActiveStore();
 
 	Status put(SymbolId symbol_id, TimeId time_id, const BlockBar &bar, bool replay);
@@ -130,7 +130,6 @@ public:
 
 private:
 	Status flush_locked();
-	void run_flush_timer();
 
 	Frequency frequency_;
 	const Calendar &calendar_;
@@ -138,12 +137,10 @@ private:
 	std::map<TimeId, ActiveTimeBlock> blocks_;
 	Status replay_status_;
 	size_t flush_bytes_;
-	uint64_t flush_interval_milliseconds_;
 	size_t dirty_bytes_;
-	bool stop_flush_timer_;
 	mutable std::mutex mutex_;
-	std::condition_variable flush_condition_;
-	std::thread flush_timer_;
+	Igniter *igniter_;
+	Igniter::Handle flush_handle_;
 };
 
 struct ParsedStagingRecord;

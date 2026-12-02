@@ -118,12 +118,14 @@ static bool ValidMarketName(const std::string& name) {
 	return true;
 }
 
-Markets::Markets(const std::string& root_path, const std::vector<MarketDef>& markets)
-	: root_path_(root_path), by_name_(), status_(Status::Ok()) {
+Markets::Markets(const std::string &root_path, const std::vector<MarketDef> &markets)
+	: root_path_(root_path), status_(Status::Ok())
+{
 	status_ = initialize(markets);
 }
 
-Status Markets::initialize(const std::vector<MarketDef>& markets) {
+Status Markets::initialize(const std::vector<MarketDef> &markets)
+{
 	if (root_path_.empty()) {
 		return Status::Error(ErrorCode::InvalidArgument, "zstfs root path is required");
 	}
@@ -140,8 +142,9 @@ Status Markets::initialize(const std::vector<MarketDef>& markets) {
 	}
 
 	std::map<std::string, std::unique_ptr<Market> > loaded;
-	for (size_t i = 0; i < markets.size(); ++i) {
-		const MarketDef& def = markets[i];
+	for (size_t i = 0; i < markets.size(); ++i)
+	{
+		const MarketDef &def = markets[i];
 		if (!ValidMarketName(def.name)) {
 			return Status::Error(ErrorCode::InvalidArgument,
 				"invalid market name: " + def.name);
@@ -155,7 +158,7 @@ Status Markets::initialize(const std::vector<MarketDef>& markets) {
 				"duplicate market name: " + def.name);
 		}
 		const std::string market_path = root_path_ + "/markets/" + def.name;
-		std::unique_ptr<Market> market(new Market(def.name, market_path, def.schedule, def.fields));
+		std::unique_ptr<Market> market(new Market(def.name, market_path, def.schedule, def.fields, this));
 		if (!market->status().ok()) {
 			return market->status();
 		}

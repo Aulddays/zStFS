@@ -7,6 +7,7 @@ libzstfs_a_SOURCES = \
 	symbols.cpp \
 	actions.cpp \
 	store.cpp \
+	igniter.cpp \
 	history.cpp \
 	market.cpp \
 	markets.cpp \

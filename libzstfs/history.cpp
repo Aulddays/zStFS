@@ -54,21 +54,12 @@ static uint64_t NextRuntimeMarketId() {
 	return g_next_runtime_market_id++;
 }
 
-History::History(Frequency frequency,
-			 const Calendar& calendar,
-			 const std::string& market_path,
-			 const Actions& actions,
-			 const Status& initial_status,
-			 DataFields fields)
-	: frequency_(frequency),
-	  calendar_(calendar),
-	  actions_(actions),
-	  fields_(fields),
-	  status_(initial_status),
-	  frequency_path_(),
-	  active_(),
-	  staging_(),
-	  vault_() {
+History::History(Frequency frequency, const Calendar &calendar,
+	const std::string &market_path, const Actions &actions,
+	const Status &initial_status, DataFields fields, Market *market)
+	: frequency_(frequency), calendar_(calendar), actions_(actions), fields_(fields),
+		market_(market), status_(initial_status)
+{
 	// Manifest validation precedes store construction. A failed open retains a
 	// History shell so the existing accessor remains source compatible, but all
 	// operations return the original CorruptData or I/O status.
@@ -81,7 +72,7 @@ History::History(Frequency frequency,
 		return;
 	}
 	const uint64_t runtime_market_id = NextRuntimeMarketId();
-	active_.reset(new ActiveStore(frequency, calendar, frequency_path));
+	active_.reset(new ActiveStore(frequency, calendar, frequency_path, market_->markets()->igniter()));
 	staging_.reset(new StagingStore(frequency, calendar, frequency_path, runtime_market_id));
 	vault_.reset(new VaultStore(frequency, calendar, frequency_path, runtime_market_id));
 	frequency_path_ = frequency_path;

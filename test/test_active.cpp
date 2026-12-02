@@ -21,6 +21,7 @@
 
 #include "zstfs/market.h"
 #include "../libzstfs/history.h"
+#include "zstfs/igniter.h"
 
 namespace {
 
@@ -286,7 +287,7 @@ void TestAutomaticFlush() {
 	const std::string threshold_path = MakeTestDirectory();
 	{
 		zstfs::ActiveStore active(zstfs::Frequency::Daily, calendar, threshold_path,
-			1, 60 * 1000);
+			nullptr, 1);
 		ExpectOk(active.put(9, time_id, bar, false));
 		ExpectOk(active.flush_if_needed());
 		assert(FileSize(threshold_path + "/active.data") == 36);
@@ -295,10 +296,13 @@ void TestAutomaticFlush() {
 
 	const std::string timer_path = MakeTestDirectory();
 	{
+		// flush_bytes is 1MB so put() does not trigger threshold flush;
+		// the Igniter timer (1s interval) will eventually flush dirty data.
+		zstfs::Igniter igniter;
 		zstfs::ActiveStore active(zstfs::Frequency::Daily, calendar, timer_path,
-			1024 * 1024, 5);
+			&igniter, 1024 * 1024, 1);
 		ExpectOk(active.put(9, time_id, bar, false));
-		std::this_thread::sleep_for(std::chrono::milliseconds(100));
+		std::this_thread::sleep_for(std::chrono::seconds(2));
 		assert(FileSize(timer_path + "/active.data") == 36);
 	}
 	RemoveTestDirectory(timer_path);
