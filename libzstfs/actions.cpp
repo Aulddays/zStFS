@@ -27,14 +27,25 @@ namespace zstfs {
 // Lifecycle and Persistence Configuration
 // Market supplies persistence before actions accept mutations.
 
-Actions::Actions()
-	: next_id_(kInvalidActionId + 1), status_(Status::Ok()) {
-}
-
-Status Actions::configure_persistence(const std::string &file_path)
+Actions::Actions(const std::string &file_path,
+	Igniter *igniter, uint32_t flush_interval_seconds)
+	: next_id_(kInvalidActionId + 1), status_(Status::Ok())
 {
 	path_ = file_path;
-	return load();
+	status_ = load();
+	if (!status_.ok())
+		return;
+	igniter_ = igniter;
+	if (igniter_)
+		flush_handle_ = igniter_->register_task(flush_interval_seconds, [this]() { flush(); });
+}
+
+Actions::~Actions()
+{
+	if (igniter_ && flush_handle_ != 0)
+		igniter_->unregister(flush_handle_);
+	if (status_.ok())
+		flush();
 }
 
 Status Actions::status() const {
@@ -209,26 +220,19 @@ Status Actions::save(const std::map<ActionId, Action>& actions,
 	return Status::Ok();
 }
 
-Status Actions::persist(const std::map<ActionId, Action>& actions,
-	ActionId next_id) {
-	std::map<ExternalActionKey, ActionId> external_event_keys;
-	for (std::map<ActionId, Action>::const_iterator it = actions.begin();
-		 it != actions.end(); ++it) {
-		if (!ValidAction(it->second) ||
-			external_event_keys.find(ActionKey(it->second)) != external_event_keys.end()) {
-			return Status::Error(ErrorCode::InvalidArgument, "invalid action set");
-		}
-		external_event_keys[ActionKey(it->second)] = it->first;
-	}
-	Status status = save(actions, next_id);
-	if (!status.ok()) {
+Status Actions::flush()
+{
+	if (!status_.ok())
+		return status_;
+	if (!dirty_)
+		return Status::Ok();
+	Status status = save(by_id_, next_id_);
+	if (!status.ok())
+	{
+		status_ = status;
 		return status;
 	}
-	by_id_ = actions;
-	by_external_event_key_ = external_event_keys;
-	next_id_ = next_id;
-	rebuild_anchors();
-	status_ = Status::Ok();
+	dirty_ = false;
 	return Status::Ok();
 }
 
@@ -252,38 +256,39 @@ static bool SameAction(const Action& left, const Action& right) {
 		left.cash_value == right.cash_value;
 }
 
-Status Actions::upsert(const Action& action) {
-	if (!status_.ok()) {
+Status Actions::upsert(const Action &action)
+{
+	if (!status_.ok())
 		return status_;
-	}
-	if (!ValidAction(action)) {
+	if (!ValidAction(action))
 		return Status::Error(ErrorCode::InvalidArgument, "invalid action");
-	}
 	std::map<ExternalActionKey, ActionId>::const_iterator existing =
 		by_external_event_key_.find(ActionKey(action));
-	if (existing == by_external_event_key_.end()) {
-		if (next_id_ == kInvalidActionId) {
+	if (existing == by_external_event_key_.end())
+	{
+		if (next_id_ == kInvalidActionId)
 			return Status::Error(ErrorCode::Conflict, "action identifier space is exhausted");
-		}
 		Action stored = action;
 		stored.id = next_id_;
-		std::map<ActionId, Action> candidate = by_id_;
-		candidate[stored.id] = stored;
-		return persist(candidate, next_id_ + 1);
+		by_id_[stored.id] = stored;
+		by_external_event_key_[ActionKey(stored)] = stored.id;
+		++next_id_;
+		dirty_ = true;
+		rebuild_anchors();
+		return Status::Ok();
 	}
 
 	Action stored = action;
 	stored.id = existing->second;
-	std::map<ActionId, Action>::const_iterator current = by_id_.find(stored.id);
-	if (current == by_id_.end()) {
+	std::map<ActionId, Action>::iterator current = by_id_.find(stored.id);
+	if (current == by_id_.end())
 		return Status::Error(ErrorCode::CorruptData, "action key index is invalid");
-	}
-	if (SameAction(current->second, stored)) {
+	if (SameAction(current->second, stored))
 		return Status::Ok();
-	}
-	std::map<ActionId, Action> candidate = by_id_;
-	candidate[stored.id] = stored;
-	return persist(candidate, next_id_);
+	current->second = stored;
+	dirty_ = true;
+	rebuild_anchors();
+	return Status::Ok();
 }
 
 Status Actions::get(SymbolId symbol_id, const std::string& begin,
@@ -310,7 +315,8 @@ Status Actions::get(SymbolId symbol_id, const std::string& begin,
 	return Status::Ok();
 }
 
-Status Actions::remove(SymbolId symbol_id, const std::string& external_event_key) {
+Status Actions::remove(SymbolId symbol_id, const std::string &external_event_key)
+{
 	if (!status_.ok()) {
 		return status_;
 	}
@@ -323,9 +329,11 @@ Status Actions::remove(SymbolId symbol_id, const std::string& external_event_key
 	if (found == by_external_event_key_.end()) {
 		return Status::Ok();
 	}
-	std::map<ActionId, Action> candidate = by_id_;
-	candidate.erase(found->second);
-	return persist(candidate, next_id_);
+	by_id_.erase(found->second);
+	by_external_event_key_.erase(found);
+	dirty_ = true;
+	rebuild_anchors();
+	return Status::Ok();
 }
 
 // =============================================================================

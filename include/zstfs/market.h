@@ -193,7 +193,9 @@ private:
 // are separate from Symbol metadata because each symbol has many events.
 class Actions {
 public:
-	Actions();
+	Actions(const std::string &file_path, Igniter *igniter = NULL,
+		uint32_t flush_interval_seconds = 60);
+	~Actions();
 
 	// upsert accepts a source event keyed by Action::external_event_key. A retry
 	// is a no-op; a changed representation with the same key replaces one action.
@@ -213,16 +215,13 @@ public:
 	              AdjustMode mode,
 	              Bar* bar) const;
 	Status status() const;
+	// flush writes dirty actions to disk. No-op when nothing has changed.
+	Status flush();
 
 private:
 	friend class Market;
-
-	Status configure_persistence(const std::string &file_path);
 	Status load();
-	Status save(const std::map<ActionId, Action>& actions,
-	            ActionId next_id) const;
-	Status persist(const std::map<ActionId, Action>& actions,
-	               ActionId next_id);
+	Status save(const std::map<ActionId, Action> &actions, ActionId next_id) const;
 	void rebuild_anchors();
 
 	std::map<ActionId, Action> by_id_;
@@ -231,6 +230,9 @@ private:
 	std::map<SymbolId, std::vector<Action> > anchors_;
 	std::string path_;
 	Status status_;
+	bool dirty_ = false;
+	Igniter *igniter_ = NULL;
+	Igniter::Handle flush_handle_ = 0;
 };
 
 // History manages one frequency of market data. Market owns one daily and one

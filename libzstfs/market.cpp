@@ -32,14 +32,17 @@ Market::Market(const std::string &name, const std::string &path,
 	const std::string &schedule, DataFields fields, Markets *markets)
 	: name_(name), path_(path), schedule_(schedule), fields_(fields),
 		markets_(markets), calendar_(new Calendar(schedule)),
-		symbols_(new Symbols()), actions_(new Actions()), status_(Status::Ok())
+		symbols_(new Symbols()), actions_(), status_(Status::Ok())
 {
 	bool symbols_created = false;
 	status_ = initialize_storage();
 	if (status_.ok())
 		status_ = symbols_->configure_persistence(path_ + "/symbols.bin", &symbols_created);
 	if (status_.ok())
-		status_ = actions_->configure_persistence(path_ + "/actions.bin");
+	{
+		actions_.reset(new Actions(path_ + "/actions.bin", markets->igniter()));
+		status_ = actions_->status();
+	}
 	daily_history_.reset(new History(Frequency::Daily, *calendar_, path_, *actions_,
 		status_, fields_, this));
 	hourly_history_.reset(new History(Frequency::Hourly, *calendar_, path_, *actions_,

@@ -884,6 +884,35 @@ void TestSymbolUpsertAndBatch() {
 	RemoveTestDirectory(path);
 }
 
+void TestActionsIgniterFlush() {
+	const std::string path = MakeTestDirectory();
+	{
+		zstfs::Igniter igniter;
+		zstfs::Actions actions(path + "/actions.bin", &igniter, 1);
+		ExpectOk(actions.status());
+
+		zstfs::Action action = {};
+		action.external_event_key = "test:event:1";
+		action.symbol_id = 1;
+		action.effective_date = "20260101";
+		action.type = zstfs::ActionType::CashDividend;
+		action.factor = 1.0;
+		action.cash_value = 0.5;
+		ExpectOk(actions.upsert(action));
+
+		std::this_thread::sleep_for(std::chrono::seconds(2));
+
+		// after Igniter fires, data should have been flushed; reload to verify
+		zstfs::Actions reloaded(path + "/actions.bin");
+		ExpectOk(reloaded.status());
+		std::vector<zstfs::Action> out;
+		ExpectOk(reloaded.get(1, "20260101", "20260101", &out));
+		assert(out.size() == 1);
+		assert(out[0].cash_value == 0.5);
+	}
+	RemoveTestDirectory(path);
+}
+
 }  // namespace
 
 int main() {
@@ -895,5 +924,6 @@ int main() {
 	TestManifestAndActions();
 	TestOfflineVaultCompaction();
 	TestSymbolUpsertAndBatch();
+	TestActionsIgniterFlush();
 	return 0;
 }

@@ -196,6 +196,7 @@ int main() {
 	ExpectOk(market.actions().get(symbol_id, "20260803", "20260803", &actions));
 	assert(actions.size() == 1);
 	const zstfs::ActionId reinserted_action_id = actions[0].id;
+	ExpectOk(market.actions().flush());
 
 	zstfs::Markets action_reloaded_markets(root_path, defs);
 	ExpectOk(action_reloaded_markets.status());
@@ -214,6 +215,7 @@ int main() {
 	second_duplicate.cash_value = 2.0;
 	ExpectOk(market.actions().upsert(first_duplicate));
 	ExpectOk(market.actions().upsert(second_duplicate));
+	ExpectOk(market.actions().flush());
 
 	const std::string actions_path = root_path + "/markets/test-market/actions.bin";
 	std::fstream actions_file(actions_path.c_str(),
