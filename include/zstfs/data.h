@@ -116,6 +116,13 @@ struct Action {
 	ActionType type;
 	double factor;
 	double cash_value;
+
+	bool operator<(const Action &other) const
+	{
+		if (effective_date != other.effective_date)
+			return effective_date < other.effective_date;
+		return id < other.id;
+	}
 };
 
 }  // namespace zstfs

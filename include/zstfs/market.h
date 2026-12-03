@@ -221,13 +221,13 @@ public:
 private:
 	friend class Market;
 	Status load();
-	Status save(const std::map<ActionId, Action> &actions, ActionId next_id) const;
-	void rebuild_anchors();
-
-	std::map<ActionId, Action> by_id_;
+	Status save() const;
+	// SymbolId -> Action vec sorted by date
+	std::map<SymbolId, std::vector<Action>> actions_;
+	// ActionId -> SymbolId and idx in actions_ vector
+	std::map<ActionId, std::pair<SymbolId, size_t>> by_id_;
 	std::map<std::pair<SymbolId, std::string>, ActionId> by_external_event_key_;
 	ActionId next_id_;
-	std::map<SymbolId, std::vector<Action> > anchors_;
 	std::string path_;
 	Status status_;
 	bool dirty_ = false;

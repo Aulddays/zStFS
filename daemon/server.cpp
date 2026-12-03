@@ -746,10 +746,8 @@ HttpResponse HandleRequest(zstfs::Markets* markets, const HttpRequest& request) 
 			if (it != query.end()) code_str = it->second;
 			std::map<std::string, std::string>::const_iterator begin_it = query.find("begin");
 			std::map<std::string, std::string>::const_iterator end_it = query.find("end");
-			if (begin_it == query.end() || end_it == query.end())
-			{
-				return LoggedError(400, "begin and end are required");
-			}
+			std::string begin_str = (begin_it != query.end()) ? begin_it->second : "";
+			std::string end_str = (end_it != query.end()) ? end_it->second : "";
 			zstfs::SymbolId symbol_id = 0;
 			std::string resolve_error;
 			status = ResolveSymbolId(market, symbol_id_str, code_str, &symbol_id, &resolve_error);
@@ -762,7 +760,7 @@ HttpResponse HandleRequest(zstfs::Markets* markets, const HttpRequest& request) 
 				return ErrorResponse(StatusCode(status), status.message());
 			}
 			std::vector<zstfs::Action> actions;
-			status = market->actions().get(symbol_id, begin_it->second, end_it->second, &actions);
+			status = market->actions().get(symbol_id, begin_str, end_str, &actions);
 			if (!status.ok()) return ErrorResponse(StatusCode(status), status.message());
 			json result;
 			result["actions"] = json::array();

@@ -122,9 +122,9 @@ static bool GetAction(const std::vector<uint8_t>& bytes, size_t* offset, Action*
 
 Status Actions::load()
 {
+	actions_.clear();
 	by_id_.clear();
 	by_external_event_key_.clear();
-	anchors_.clear();
 	next_id_ = kInvalidActionId + 1;
 	std::ifstream input(path_.c_str(), std::ios::binary);
 	if (!input)
@@ -135,7 +135,7 @@ Status Actions::load()
 			status_ = Status::Error(ErrorCode::IoError, "cannot open actions.bin");
 			return status_;
 		}
-		status_ = save(by_id_, next_id_);
+		status_ = save();
 		return status_;
 	}
 	std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(input)),
@@ -167,12 +167,15 @@ Status Actions::load()
 	ActionId max_id = kInvalidActionId;
 	for (uint32_t i = 0; i < count; ++i) {
 		Action action = {};
-		if (!GetAction(bytes, &offset, &action) || by_id_.find(action.id) != by_id_.end() ||
+		if (!GetAction(bytes, &offset, &action) ||
+			by_id_.find(action.id) != by_id_.end() ||
 			by_external_event_key_.find(ActionKey(action)) != by_external_event_key_.end()) {
 			status_ = Status::Error(ErrorCode::CorruptData, "invalid actions.bin record");
 			return status_;
 		}
-		by_id_[action.id] = action;
+		std::vector<Action> &vec = actions_[action.symbol_id];
+		vec.push_back(action);
+		by_id_[action.id] = std::make_pair(action.symbol_id, vec.size() - 1);
 		by_external_event_key_[ActionKey(action)] = action.id;
 		max_id = std::max(max_id, action.id);
 	}
@@ -181,13 +184,19 @@ Status Actions::load()
 		return status_;
 	}
 	next_id_ = persisted_next_id;
-	rebuild_anchors();
+	// sort each symbol's vector and rebuild by_id_ indices
+	for (std::map<SymbolId, std::vector<Action> >::iterator sit = actions_.begin();
+		 sit != actions_.end(); ++sit) {
+		std::sort(sit->second.begin(), sit->second.end());
+		for (size_t i = 0; i < sit->second.size(); ++i)
+			by_id_[sit->second[i].id] = std::make_pair(sit->first, i);
+	}
 	status_ = Status::Ok();
 	return status_;
 }
 
-Status Actions::save(const std::map<ActionId, Action>& actions,
-	ActionId next_id) const {
+Status Actions::save() const
+{
 	std::vector<uint8_t> bytes;
 	bytes.push_back('Z');
 	bytes.push_back('A');
@@ -195,11 +204,15 @@ Status Actions::save(const std::map<ActionId, Action>& actions,
 	bytes.push_back('8');
 	PutU16(&bytes, kActionsVersion);
 	PutU16(&bytes, 0);
-	PutU32(&bytes, static_cast<uint32_t>(actions.size()));
-	PutU32(&bytes, next_id);
-	for (std::map<ActionId, Action>::const_iterator it = actions.begin();
-		 it != actions.end(); ++it) {
-		PutAction(&bytes, it->second);
+	PutU32(&bytes, static_cast<uint32_t>(by_id_.size()));
+	PutU32(&bytes, next_id_);
+
+	// write in ActionId order for stable file layout
+	for (std::map<ActionId, std::pair<SymbolId, size_t> >::const_iterator it = by_id_.begin();
+		 it != by_id_.end(); ++it)
+	{
+		const Action &action = actions_.at(it->second.first)[it->second.second];
+		PutAction(&bytes, action);
 	}
 
 	const std::string temporary = path_ + ".tmp-actions";
@@ -226,7 +239,7 @@ Status Actions::flush()
 		return status_;
 	if (!dirty_)
 		return Status::Ok();
-	Status status = save(by_id_, next_id_);
+	Status status = save();
 	if (!status.ok())
 	{
 		status_ = status;
@@ -239,13 +252,6 @@ Status Actions::flush()
 // =============================================================================
 // Raw Action Mutation and Query
 // Raw queries and mutations use stable effective-date then ActionId ordering.
-
-static bool ActionOrder(const Action& left, const Action& right) {
-	if (left.effective_date != right.effective_date) {
-		return left.effective_date < right.effective_date;
-	}
-	return left.id < right.id;
-}
 
 static bool SameAction(const Action& left, const Action& right) {
 	return left.id == right.id &&
@@ -270,48 +276,78 @@ Status Actions::upsert(const Action &action)
 			return Status::Error(ErrorCode::Conflict, "action identifier space is exhausted");
 		Action stored = action;
 		stored.id = next_id_;
-		by_id_[stored.id] = stored;
+
+		std::vector<Action> &vec = actions_[stored.symbol_id];
+		// find insertion point to keep sorted order
+		size_t pos = 0;
+		while (pos < vec.size() && vec[pos] < stored)
+			++pos;
+		vec.insert(vec.begin() + pos, stored);
+		// update by_id_ indices for elements at and after pos
+		for (size_t i = pos; i < vec.size(); ++i)
+			by_id_[vec[i].id] = std::make_pair(stored.symbol_id, i);
+
 		by_external_event_key_[ActionKey(stored)] = stored.id;
 		++next_id_;
 		dirty_ = true;
-		rebuild_anchors();
 		return Status::Ok();
 	}
 
 	Action stored = action;
 	stored.id = existing->second;
-	std::map<ActionId, Action>::iterator current = by_id_.find(stored.id);
-	if (current == by_id_.end())
+	std::map<ActionId, std::pair<SymbolId, size_t> >::const_iterator id_it = by_id_.find(stored.id);
+	if (id_it == by_id_.end())
 		return Status::Error(ErrorCode::CorruptData, "action key index is invalid");
-	if (SameAction(current->second, stored))
+
+	SymbolId symbol_id = id_it->second.first;
+	size_t idx = id_it->second.second;
+	std::vector<Action> &vec = actions_[symbol_id];
+	if (SameAction(vec[idx], stored))
 		return Status::Ok();
-	current->second = stored;
+
+	// remove old entry
+	vec.erase(vec.begin() + idx);
+	for (size_t i = idx; i < vec.size(); ++i)
+		by_id_[vec[i].id] = std::make_pair(symbol_id, i);
+
+	// insert at new position (may be same symbol or different symbol)
+	std::vector<Action> &new_vec = actions_[stored.symbol_id];
+	size_t pos = 0;
+	while (pos < new_vec.size() && new_vec[pos] < stored)
+		++pos;
+	new_vec.insert(new_vec.begin() + pos, stored);
+	for (size_t i = pos; i < new_vec.size(); ++i)
+		by_id_[new_vec[i].id] = std::make_pair(stored.symbol_id, i);
+
 	dirty_ = true;
-	rebuild_anchors();
 	return Status::Ok();
 }
 
-Status Actions::get(SymbolId symbol_id, const std::string& begin,
-	const std::string& end, std::vector<Action>* out) const {
+Status Actions::get(SymbolId symbol_id, const std::string &begin,
+	const std::string &end, std::vector<Action> *out) const
+{
 	if (out == NULL) {
 		return Status::Error(ErrorCode::InvalidArgument, "out is required");
 	}
 	if (!status_.ok()) {
 		return status_;
 	}
-	if (begin > end) {
+	if (!begin.empty() && !end.empty() && begin > end)
 		return Status::Error(ErrorCode::InvalidArgument, "begin must not exceed end");
-	}
 	out->clear();
-	for (std::map<ActionId, Action>::const_iterator it = by_id_.begin();
-		 it != by_id_.end(); ++it) {
-		const Action& action = it->second;
-		if (action.symbol_id == symbol_id && action.effective_date >= begin &&
-			action.effective_date <= end) {
-			out->push_back(action);
-		}
+	std::map<SymbolId, std::vector<Action> >::const_iterator sit = actions_.find(symbol_id);
+	if (sit == actions_.end())
+		return Status::Ok();
+	const std::vector<Action> &vec = sit->second;
+	for (size_t i = 0; i < vec.size(); ++i)
+	{
+		const Action &action = vec[i];
+		if (!begin.empty() && action.effective_date < begin)
+			continue;
+		if (!end.empty() && action.effective_date > end)
+			continue;
+		out->push_back(action);
 	}
-	std::sort(out->begin(), out->end(), ActionOrder);
 	return Status::Ok();
 }
 
@@ -329,29 +365,25 @@ Status Actions::remove(SymbolId symbol_id, const std::string &external_event_key
 	if (found == by_external_event_key_.end()) {
 		return Status::Ok();
 	}
+	std::vector<Action> &vec = actions_[symbol_id];
+	size_t idx = by_id_[found->second].second;
+	vec.erase(vec.begin() + idx);
+	// update by_id_ indices for elements after the erased position
+	for (size_t i = idx; i < vec.size(); ++i)
+		by_id_[vec[i].id] = std::make_pair(symbol_id, i);
+	if (vec.empty())
+		actions_.erase(symbol_id);
+
 	by_id_.erase(found->second);
 	by_external_event_key_.erase(found);
 	dirty_ = true;
-	rebuild_anchors();
 	return Status::Ok();
 }
 
 // =============================================================================
-// Adjustment Anchors and Bar Transformation
-// Anchors are derived from raw actions and never persisted. Forward applies
-// inverse transforms through a bar; Backward applies later normal transforms.
-
-void Actions::rebuild_anchors() {
-	anchors_.clear();
-	for (std::map<ActionId, Action>::const_iterator it = by_id_.begin();
-		 it != by_id_.end(); ++it) {
-		anchors_[it->second.symbol_id].push_back(it->second);
-	}
-	for (std::map<SymbolId, std::vector<Action> >::iterator it = anchors_.begin();
-		 it != anchors_.end(); ++it) {
-		std::sort(it->second.begin(), it->second.end(), ActionOrder);
-	}
-}
+// Bar Adjustment
+// Actions are kept sorted by effective_date then ActionId so forward/backward
+// adjustment can walk one symbol's vector in date order.
 
 static void ApplyAction(const Action& action, bool inverse, Bar* bar) {
 	if (action.type == ActionType::CashDividend) {
@@ -439,10 +471,9 @@ Status Actions::adjust(SymbolId symbol_id, const std::string& time,
 	if (mode == AdjustMode::Raw || bar->state != BarState::Normal) {
 		return Status::Ok();
 	}
-	std::map<SymbolId, std::vector<Action> >::const_iterator found = anchors_.find(symbol_id);
-	if (found == anchors_.end()) {
+	std::map<SymbolId, std::vector<Action> >::const_iterator found = actions_.find(symbol_id);
+	if (found == actions_.end())
 		return Status::Ok();
-	}
 	const std::vector<Action>& actions = found->second;
 	if (mode == AdjustMode::Forward) {
 		for (std::vector<Action>::const_reverse_iterator it = actions.rbegin();
