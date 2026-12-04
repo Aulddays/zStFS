@@ -70,7 +70,8 @@ static bool ValidActionType(ActionType type) {
 		value <= static_cast<int>(ActionType::RightsIssue);
 }
 
-static bool ValidAction(const Action& action) {
+static bool ValidAction(const Action &action)
+{
 	if (action.external_event_key.empty() ||
 		action.external_event_key.size() > kMaxExternalEventKeyLength ||
 		action.symbol_id == kInvalidSymbolId || action.effective_date.empty() ||
@@ -78,10 +79,18 @@ static bool ValidAction(const Action& action) {
 		!std::isfinite(action.cash_value)) {
 		return false;
 	}
-	if ((action.type == ActionType::Split ||
-	     action.type == ActionType::ReverseSplit ||
-	     action.type == ActionType::StockDividend ||
-	     action.type == ActionType::RightsIssue) && action.factor <= 0.0) {
+	if ((action.type == ActionType::Split || action.type == ActionType::StockDividend ||
+			action.type == ActionType::RightsIssue) && action.factor <= 1.0)
+	{
+		return false;
+	}
+	if (action.type == ActionType::ReverseSplit && action.factor >= 1.0)
+	{
+		return false;
+	}
+	if ((action.type == ActionType::CashDividend || action.type == ActionType::RightsIssue) &&
+		action.cash_value < 0.0)
+	{
 		return false;
 	}
 	return true;
@@ -382,17 +391,22 @@ Status Actions::remove(SymbolId symbol_id, const std::string &external_event_key
 
 // =============================================================================
 // Bar Adjustment
-// Actions are kept sorted by effective_date then ActionId so forward/backward
+// Actions are kept sorted by effective_date then ActionId so QFQ/HFQ
 // adjustment can walk one symbol's vector in date order.
 
-static void ApplyAction(const Action& action, bool inverse, Bar* bar) {
-	if (action.type == ActionType::CashDividend) {
-		if (inverse) {
+static void ApplyAction(const Action &action, bool hfq, Bar *bar)
+{
+	if (action.type == ActionType::CashDividend)
+	{
+		if (hfq)
+		{
 			bar->open += action.cash_value;
 			bar->high += action.cash_value;
 			bar->low += action.cash_value;
 			bar->close += action.cash_value;
-		} else {
+		}
+		else
+		{
 			bar->open -= action.cash_value;
 			bar->high -= action.cash_value;
 			bar->low -= action.cash_value;
@@ -401,17 +415,25 @@ static void ApplyAction(const Action& action, bool inverse, Bar* bar) {
 		return;
 	}
 
-	const bool split = action.type == ActionType::Split ||
-		action.type == ActionType::StockDividend;
+	// Split / StockDividend / ReverseSplit: factor = new_shares / old_shares.
+	// Split and StockDividend have factor > 1 (more shares, lower price).
+	// ReverseSplit has factor < 1 (fewer shares, higher price).
+	const bool split_like = action.type == ActionType::Split ||
+		action.type == ActionType::StockDividend ||
+		action.type == ActionType::ReverseSplit;
 	const double factor = action.factor;
-	if (split) {
-		if (inverse) {
+	if (split_like)
+	{
+		if (hfq)
+		{
 			bar->open *= factor;
 			bar->high *= factor;
 			bar->low *= factor;
 			bar->close *= factor;
 			bar->volume /= factor;
-		} else {
+		}
+		else
+		{
 			bar->open /= factor;
 			bar->high /= factor;
 			bar->low /= factor;
@@ -421,50 +443,30 @@ static void ApplyAction(const Action& action, bool inverse, Bar* bar) {
 		return;
 	}
 
-	if (action.type == ActionType::ReverseSplit) {
-		if (inverse) {
-			bar->open /= factor;
-			bar->high /= factor;
-			bar->low /= factor;
-			bar->close /= factor;
-			bar->volume *= factor;
-		} else {
-			bar->open *= factor;
-			bar->high *= factor;
-			bar->low *= factor;
-			bar->close *= factor;
-			bar->volume /= factor;
-		}
-		return;
-	}
-
-	// A rights issue is the factor transform followed by its cash transform.
-	// Its inverse must undo cash first, then undo the factor transform.
-	if (inverse) {
-		bar->open += action.cash_value;
-		bar->high += action.cash_value;
-		bar->low += action.cash_value;
-		bar->close += action.cash_value;
-		bar->open *= factor;
-		bar->high *= factor;
-		bar->low *= factor;
-		bar->close *= factor;
+	// Rights issue: factor = 1 + ratio, cash_value = subscription price per share.
+	// Ex-rights: P_ex = (P + P_rights * (factor - 1)) / factor
+	const double ratio = factor - 1.0;
+	const double cash_contrib = action.cash_value * ratio;
+	if (hfq)
+	{
+		bar->open = bar->open * factor - cash_contrib;
+		bar->high = bar->high * factor - cash_contrib;
+		bar->low = bar->low * factor - cash_contrib;
+		bar->close = bar->close * factor - cash_contrib;
 		bar->volume /= factor;
-	} else {
-		bar->open /= factor;
-		bar->high /= factor;
-		bar->low /= factor;
-		bar->close /= factor;
+	}
+	else
+	{
+		bar->open = (bar->open + cash_contrib) / factor;
+		bar->high = (bar->high + cash_contrib) / factor;
+		bar->low = (bar->low + cash_contrib) / factor;
+		bar->close = (bar->close + cash_contrib) / factor;
 		bar->volume *= factor;
-		bar->open -= action.cash_value;
-		bar->high -= action.cash_value;
-		bar->low -= action.cash_value;
-		bar->close -= action.cash_value;
 	}
 }
 
-Status Actions::adjust(SymbolId symbol_id, const std::string& time,
-	AdjustMode mode, Bar* bar) const {
+Status Actions::adjust(SymbolId symbol_id, const std::string &time, AdjustMode mode, Bar *bar) const
+{
 	if (bar == NULL || bar->symbol_id != symbol_id) {
 		return Status::Error(ErrorCode::InvalidArgument, "invalid adjustment bar");
 	}
@@ -474,24 +476,36 @@ Status Actions::adjust(SymbolId symbol_id, const std::string& time,
 	std::map<SymbolId, std::vector<Action> >::const_iterator found = actions_.find(symbol_id);
 	if (found == actions_.end())
 		return Status::Ok();
-	const std::vector<Action>& actions = found->second;
-	if (mode == AdjustMode::Forward) {
-		for (std::vector<Action>::const_reverse_iterator it = actions.rbegin();
-			 it != actions.rend(); ++it) {
-			if (it->effective_date <= time) {
-				ApplyAction(*it, true, bar);
-			}
-		}
-	} else if (mode == AdjustMode::Backward) {
-		for (std::vector<Action>::const_iterator it = actions.begin();
-			 it != actions.end(); ++it) {
-			if (it->effective_date > time) {
+	const std::vector<Action> &actions = found->second;
+	// QFQ (前复权): align historical prices to the latest (ex-dividend) basis.
+	// Apply actions with effective_date > bar time (dividends that happened
+	// after the bar, pulling the historical price down to current basis).
+	// On the ex-date itself, the market price is already adjusted, so the
+	// same-day action is NOT applied (boundary: >, not >=).
+	//
+	// HFQ (后复权): align all prices to the original (pre-dividend) basis.
+	// Apply actions with effective_date <= bar time (dividends that happened
+	// on or before the bar, pushing the price back to original basis).
+	// On the ex-date itself, the market price is already adjusted, so the
+	// same-day action IS applied to restore the original price (boundary: <=).
+	if (mode == AdjustMode::QFQ)
+	{
+		for (std::vector<Action>::const_iterator it = actions.begin(); it != actions.end(); ++it)
+		{
+			if (it->effective_date > time)
 				ApplyAction(*it, false, bar);
-			}
 		}
-	} else {
-		return Status::Error(ErrorCode::InvalidArgument, "unknown adjustment mode");
 	}
+	else if (mode == AdjustMode::HFQ)
+	{
+		for (std::vector<Action>::const_reverse_iterator it = actions.rbegin(); it != actions.rend(); ++it)
+		{
+			if (it->effective_date <= time)
+				ApplyAction(*it, true, bar);
+		}
+	}
+	else
+		return Status::Error(ErrorCode::InvalidArgument, "unknown adjustment mode");
 	return Status::Ok();
 }
 

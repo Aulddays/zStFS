@@ -47,8 +47,8 @@ enum class ActionType {
 
 enum class AdjustMode {
 	Raw,
-	Forward,
-	Backward
+	QFQ,	// 前复权 / Forward adjusted
+	HFQ	// 后复权 / Backward adjusted
 };
 
 enum class FieldId {
@@ -121,6 +121,13 @@ struct Action {
 	{
 		if (effective_date != other.effective_date)
 			return effective_date < other.effective_date;
+		// cash dividend sorts before all factor-based actions on the same day
+		// so that ex-dividend + ex-rights produce the correct combined price:
+		// P_ex = (P - cash) / factor
+		const bool this_cash = (type == ActionType::CashDividend);
+		const bool other_cash = (other.type == ActionType::CashDividend);
+		if (this_cash != other_cash)
+			return this_cash;
 		return id < other.id;
 	}
 };

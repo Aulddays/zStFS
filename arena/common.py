@@ -134,9 +134,9 @@ def cna_code(code, prefix=None):
     if pfx == "":
         pfx = prefix
     if pfx is None:
-        if code.startswith("6"):
+        if code.startswith(("6", "5")):
             pfx = "sh"
-        elif code.startswith("0") or code.startswith("3"):
+        elif code.startswith(("0", "3", "159")):
             pfx = "sz"
         elif code[0] in "489":
             pfx = "bj"

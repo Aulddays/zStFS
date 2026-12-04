@@ -239,8 +239,8 @@ bool ParseFrequency(const std::string& value, zstfs::Frequency* output) {
 
 bool ParseAdjust(const std::string& value, zstfs::AdjustMode* output) {
 	if (value.empty() || value == "raw") *output = zstfs::AdjustMode::Raw;
-	else if (value == "forward") *output = zstfs::AdjustMode::Forward;
-	else if (value == "backward") *output = zstfs::AdjustMode::Backward;
+	else if (value == "qfq" || value == "forward") *output = zstfs::AdjustMode::QFQ;
+	else if (value == "hfq" || value == "backward") *output = zstfs::AdjustMode::HFQ;
 	else return false;
 	return true;
 }

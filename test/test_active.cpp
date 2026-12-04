@@ -552,21 +552,47 @@ void TestManifestAndActions() {
 		ExpectOk(history.get(symbol_id, "20260803", "20260803",
 			zstfs::AdjustMode::Raw, &values));
 		assert(values.size() == 1 && CloseEnough(values[0].close, 100.0));
+
+		// ---- QFQ (前复权): apply actions with effective_date > bar time ----
+		// 20260803 (pre-split): split + dividend both after, so both apply
+		//   close: 100 / 2 (split) - 5 (div) = 45
+		//   volume: 100 * 2 = 200
 		ExpectOk(history.get(symbol_id, "20260803", "20260803",
-			zstfs::AdjustMode::Backward, &values));
+			zstfs::AdjustMode::QFQ, &values));
 		assert(values.size() == 1 && values[0].close == 45.0 && values[0].volume == 200.0);
+		// 20260804 (ex-date): only dividend after; split is on the same day, not applied
+		//   close: 60 - 5 = 55
+		//   volume: 100 (unchanged)
+		ExpectOk(history.get(symbol_id, "20260804", "20260804",
+			zstfs::AdjustMode::QFQ, &values));
+		assert(values.size() == 1 && values[0].close == 55.0 && values[0].volume == 100.0);
 
 		zstfs::Action corrected_split = actions[0];
 		corrected_split.factor = 4.0;
 		ExpectOk(market.actions().upsert(corrected_split));
+
+		// ---- QFQ after split factor correction ----
+		// 20260803: close 100 / 4 - 5 = 20, volume 100 * 4 = 400
 		ExpectOk(history.get(symbol_id, "20260803", "20260803",
-			zstfs::AdjustMode::Backward, &values));
+			zstfs::AdjustMode::QFQ, &values));
 		assert(values.size() == 1 && values[0].close == 20.0 && values[0].volume == 400.0);
+
+		// ---- HFQ (后复权): apply actions with effective_date <= bar time ----
+		// 20260803 (pre-split): no actions before, raw price
+		//   close: 100, volume: 100
+		ExpectOk(history.get(symbol_id, "20260803", "20260803",
+			zstfs::AdjustMode::HFQ, &values));
+		assert(values.size() == 1 && values[0].close == 100.0 && values[0].volume == 100.0);
+		// 20260804 (ex-date): split on same day IS applied (restore original price)
+		//   close: 60 * 4 = 240
+		//   volume: 100 / 4 = 25
 		ExpectOk(history.get(symbol_id, "20260804", "20260804",
-			zstfs::AdjustMode::Forward, &values));
+			zstfs::AdjustMode::HFQ, &values));
 		assert(values.size() == 1 && values[0].close == 240.0 && values[0].volume == 25.0);
+
+		// missing bar: state is preserved regardless of adjust mode
 		ExpectOk(history.get(symbol_id, "20260805", "20260805",
-			zstfs::AdjustMode::Backward, &values));
+			zstfs::AdjustMode::QFQ, &values));
 		assert(values.size() == 1 && values[0].state == zstfs::BarState::Missing &&
 			values[0].close == 0.0);
 	}
