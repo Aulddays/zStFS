@@ -554,36 +554,42 @@ void TestManifestAndActions() {
 		assert(values.size() == 1 && CloseEnough(values[0].close, 100.0));
 
 		// ---- QFQ (前复权): apply actions with effective_date > bar time ----
-		// 20260803 (pre-split): split + dividend both after, so both apply
-		//   close: 100 / 2 (split) - 5 (div) = 45
+		// 20260803 (pre-split): split + dividend both after, both apply
+		//   split ratio: 1/2 = 0.5
+		//   dividend ratio (ref=100): (100-5)/100 = 0.95
+		//   combined: 0.5 * 0.95 = 0.475
+		//   close: 100 * 0.475 = 47.5
 		//   volume: 100 * 2 = 200
 		ExpectOk(history.get(symbol_id, "20260803", "20260803",
 			zstfs::AdjustMode::QFQ, &values));
-		assert(values.size() == 1 && values[0].close == 45.0 && values[0].volume == 200.0);
-		// 20260804 (ex-date): only dividend after; split is on the same day, not applied
-		//   close: 60 - 5 = 55
+		assert(values.size() == 1 && CloseEnough(values[0].close, 47.5) && values[0].volume == 200.0);
+		// 20260804 (ex-date): only dividend after; split same-day, not applied
+		//   dividend ratio (ref=60): (60-5)/60 = 55/60
+		//   close: 60 * 55/60 = 55
 		//   volume: 100 (unchanged)
 		ExpectOk(history.get(symbol_id, "20260804", "20260804",
 			zstfs::AdjustMode::QFQ, &values));
-		assert(values.size() == 1 && values[0].close == 55.0 && values[0].volume == 100.0);
+		assert(values.size() == 1 && CloseEnough(values[0].close, 55.0) && values[0].volume == 100.0);
 
 		zstfs::Action corrected_split = actions[0];
 		corrected_split.factor = 4.0;
 		ExpectOk(market.actions().upsert(corrected_split));
 
-		// ---- QFQ after split factor correction ----
-		// 20260803: close 100 / 4 - 5 = 20, volume 100 * 4 = 400
+		// ---- QFQ after split factor correction (factor=4) ----
+		// 20260803: split ratio 1/4, dividend ratio 0.95
+		//   close: 100 * 0.25 * 0.95 = 23.75
+		//   volume: 100 * 4 = 400
 		ExpectOk(history.get(symbol_id, "20260803", "20260803",
 			zstfs::AdjustMode::QFQ, &values));
-		assert(values.size() == 1 && values[0].close == 20.0 && values[0].volume == 400.0);
+		assert(values.size() == 1 && CloseEnough(values[0].close, 23.75) && values[0].volume == 400.0);
 
 		// ---- HFQ (后复权): apply actions with effective_date <= bar time ----
-		// 20260803 (pre-split): no actions before, raw price
+		// 20260803 (pre-split): no action before or on the day
 		//   close: 100, volume: 100
 		ExpectOk(history.get(symbol_id, "20260803", "20260803",
 			zstfs::AdjustMode::HFQ, &values));
 		assert(values.size() == 1 && values[0].close == 100.0 && values[0].volume == 100.0);
-		// 20260804 (ex-date): split on same day IS applied (restore original price)
+		// 20260804 (split ex-date)
 		//   close: 60 * 4 = 240
 		//   volume: 100 / 4 = 25
 		ExpectOk(history.get(symbol_id, "20260804", "20260804",
@@ -595,6 +601,118 @@ void TestManifestAndActions() {
 			zstfs::AdjustMode::QFQ, &values));
 		assert(values.size() == 1 && values[0].state == zstfs::BarState::Missing &&
 			values[0].close == 0.0);
+	}
+	RemoveTestDirectory(path);
+}
+
+// Verify QFQ / HFQ batch adjustment with multiple actions across many days.
+// Tests the O(n_bars + n_actions) fast path (adjust_range) end-to-end.
+void TestActionsBatchAdjust()
+{
+	const zstfs::SymbolId sid = 80;
+	const std::string path = MakeTestDirectory();
+	{
+		MarketFixture fixture(path, "batch-adjust", "CNA");
+		zstfs::Market &market = fixture.market();
+		ExpectOk(market.status());
+		zstfs::History &history = market.history(zstfs::Frequency::Daily);
+
+		// 10 trading days, all at close=100 for easy verification:
+		//   day 0: 0803 (Mon) — before any action
+		//   day 1: 0804 (Tue)
+		//   day 2: 0805 (Wed) — stock_dividend ex-date (10送5, factor=1.5)
+		//   day 3: 0806 (Thu)
+		//   day 4: 0807 (Fri)
+		//   day 5: 0810 (Mon) — cash_dividend ex-date (cash=1.0)
+		//   day 6: 0811 (Tue)
+		//   day 7: 0812 (Wed) — split ex-date (1拆2, factor=2.0)
+		//   day 8: 0813 (Thu)
+		//   day 9: 0814 (Fri)
+		const char *days[] = {
+			"20260803", "20260804", "20260805", "20260806", "20260807",
+			"20260810", "20260811", "20260812", "20260813", "20260814"
+		};
+		for (int i = 0; i < 10; ++i)
+			ExpectOk(history.put(BarFor(sid, zstfs::Frequency::Daily, days[i], 100.0)));
+
+		zstfs::Action a1 = {};
+		a1.external_event_key = "test:sd:0805";
+		a1.symbol_id = sid;
+		a1.effective_date = "20260805";
+		a1.type = zstfs::ActionType::StockDividend;
+		a1.factor = 1.5;
+		ExpectOk(market.actions().upsert(a1));
+
+		zstfs::Action a2 = {};
+		a2.external_event_key = "test:cd:0810";
+		a2.symbol_id = sid;
+		a2.effective_date = "20260810";
+		a2.type = zstfs::ActionType::CashDividend;
+		a2.cash_value = 1.0;
+		ExpectOk(market.actions().upsert(a2));
+
+		zstfs::Action a3 = {};
+		a3.external_event_key = "test:sp:0812";
+		a3.symbol_id = sid;
+		a3.effective_date = "20260812";
+		a3.type = zstfs::ActionType::Split;
+		a3.factor = 2.0;
+		ExpectOk(market.actions().upsert(a3));
+
+		std::vector<zstfs::Bar> values;
+
+		// ---- Raw ----
+		ExpectOk(history.get(sid, "20260803", "20260814",
+			zstfs::AdjustMode::Raw, &values));
+		assert(values.size() == 10);
+		for (size_t i = 0; i < values.size(); ++i)
+			assert(CloseEnough(values[i].close, 100.0));
+
+		// QFQ
+		ExpectOk(history.get(sid, "20260803", "20260814",
+			zstfs::AdjustMode::QFQ, &values));
+		assert(values.size() == 10);
+		// days 0-1: all three actions applied
+		assert(CloseEnough(values[0].close, 100.0 / 2.0 * 99.0 / 100.0 / 1.5));
+		assert(CloseEnough(values[1].close, 100.0 / 2.0 * 99.0 / 100.0 / 1.5));
+		assert(CloseEnough(values[0].volume, 100.0 * 1.5 * 2.0));
+		// days 2-4: cash_div + split (stock_div on same day, not applied)
+		assert(CloseEnough(values[2].close, 100.0 / 2.0 * 99.0 / 100.0));
+		assert(CloseEnough(values[3].close, 100.0 / 2.0 * 99.0 / 100.0));
+		assert(CloseEnough(values[4].close, 100.0 / 2.0 * 99.0 / 100.0));
+		assert(CloseEnough(values[2].volume, 100.0 * 2.0));
+		// days 5-6: split only (cash_div on same day, not applied)
+		assert(CloseEnough(values[5].close, 100.0 / 2.0));
+		assert(CloseEnough(values[6].close, 100.0 / 2.0));
+		assert(CloseEnough(values[5].volume, 100.0 * 2.0));
+		// days 7-9: no actions after
+		assert(CloseEnough(values[7].close, 100.0));
+		assert(CloseEnough(values[8].close, 100.0));
+		assert(CloseEnough(values[9].close, 100.0));
+		assert(CloseEnough(values[7].volume, 100.0));
+
+		// HFQ
+		ExpectOk(history.get(sid, "20260803", "20260814",
+			zstfs::AdjustMode::HFQ, &values));
+		assert(values.size() == 10);
+		// days 0-1
+		assert(CloseEnough(values[0].close, 100.0));
+		assert(CloseEnough(values[1].close, 100.0));
+		assert(CloseEnough(values[0].volume, 100.0));
+		// days 2-4: stock_div applied
+		assert(CloseEnough(values[2].close, 100.0 * 1.5));
+		assert(CloseEnough(values[3].close, 100.0 * 1.5));
+		assert(CloseEnough(values[4].close, 100.0 * 1.5));
+		assert(CloseEnough(values[2].volume, 100.0 / 1.5));
+		// days 5-6: + cash_div
+		assert(CloseEnough(values[5].close, 100.0 * 1.5 * 100.0 / 99.0));
+		assert(CloseEnough(values[6].close, 100.0 * 1.5 * 100.0 / 99.0));
+		assert(CloseEnough(values[5].volume, 100.0 / 1.5));
+		// days 7-9: + split
+		assert(CloseEnough(values[7].close, 100.0 * 1.5 * 100.0 / 99.0 * 2.0));
+		assert(CloseEnough(values[8].close, 100.0 * 1.5 * 100.0 / 99.0 * 2.0));
+		assert(CloseEnough(values[9].close, 100.0 * 1.5 * 100.0 / 99.0 * 2.0));
+		assert(CloseEnough(values[7].volume, 100.0 / 1.5 / 2.0));
 	}
 	RemoveTestDirectory(path);
 }
@@ -948,6 +1066,7 @@ int main() {
 	TestHourlyOrderingAndCanonicalSlots();
 	TestVaultPersistenceMergeAndCorruption();
 	TestManifestAndActions();
+	TestActionsBatchAdjust();
 	TestOfflineVaultCompaction();
 	TestSymbolUpsertAndBatch();
 	TestActionsIgniterFlush();

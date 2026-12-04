@@ -207,13 +207,9 @@ public:
 	// remove retracts a source event by its symbol and external key. Removing an
 	// already absent key succeeds so source reconciliation can be retried safely.
 	Status remove(SymbolId symbol_id, const std::string& external_event_key);
-	// adjust transforms a raw bar to the requested corporate-action basis.
-	// Raw actions remain the only persistent representation; the ordered
-	// in-memory anchors are rebuilt whenever the action set changes.
-	Status adjust(SymbolId symbol_id,
-	              const std::string& time,
-	              AdjustMode mode,
-	              Bar* bar) const;
+	// adjust_range adjusts an array of bars (one symbol, time-sorted ascending)
+	Status adjust_range(SymbolId symbol_id, AdjustMode mode,
+			std::vector<Bar>::iterator begin, std::vector<Bar>::iterator end) const;
 	Status status() const;
 	// flush writes dirty actions to disk. No-op when nothing has changed.
 	Status flush();

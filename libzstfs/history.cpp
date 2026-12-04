@@ -419,25 +419,64 @@ Status History::get(const std::vector<SymbolId>& symbol_ids,
 		merged[key] = active_bars[i];
 	}
 	out->clear();
-	out->reserve(merged.size());
-	for (std::map<std::pair<TimeId, SymbolId>, ActiveBar>::const_iterator it = merged.begin();
-		 it != merged.end(); ++it) {
-		const ActiveBar& active_bar = it->second;
+
+	if (adjust_mode == AdjustMode::Raw)
+	{
+		out->reserve(merged.size());
+		for (std::map<std::pair<TimeId, SymbolId>, ActiveBar>::const_iterator it = merged.begin();
+				it != merged.end(); ++it)
+		{
+			const ActiveBar &active_bar = it->second;
+			std::string local_time;
+			status = LocalTime(calendar_, frequency_, active_bar.time_id, &local_time);
+			if (!status.ok())
+				return status;
+			out->push_back({active_bar.symbol_id, frequency_, local_time,
+				active_bar.bar.state, active_bar.bar.open,
+				active_bar.bar.high, active_bar.bar.low,
+				active_bar.bar.close, active_bar.bar.volume});
+		}
+		return corrupt ? Status::Error(ErrorCode::CorruptData,
+			"one or more history range blocks are corrupt") : Status::Ok();
+	}
+
+	// Non-raw: group by symbol and sort by date for proportional adjustment, then re-merge.
+	// each symbol's bars must be processed as a time-ordered sequence.
+	std::map<SymbolId, std::vector<Bar> > by_symbol;
+	for (std::map<std::pair<TimeId, SymbolId>, ActiveBar>::const_iterator it =
+		merged.begin(); it != merged.end(); ++it)
+	{
+		const ActiveBar &active_bar = it->second;
 		std::string local_time;
 		status = LocalTime(calendar_, frequency_, active_bar.time_id, &local_time);
-		if (!status.ok()) {
+		if (!status.ok())
 			return status;
-		}
-		Bar bar = {active_bar.symbol_id, frequency_, local_time,
+		by_symbol[active_bar.symbol_id].push_back({active_bar.symbol_id, frequency_, local_time,
 			active_bar.bar.state, active_bar.bar.open,
 			active_bar.bar.high, active_bar.bar.low,
-			active_bar.bar.close, active_bar.bar.volume};
-		status = actions_.adjust(active_bar.symbol_id, local_time, adjust_mode, &bar);
-		if (!status.ok()) {
-			return status;
-		}
-		out->push_back(bar);
+			active_bar.bar.close, active_bar.bar.volume});
 	}
+	for (std::map<SymbolId, std::vector<Bar> >::iterator it = by_symbol.begin();
+		it != by_symbol.end(); ++it)
+	{
+		status = actions_.adjust_range(it->first, adjust_mode,
+			it->second.begin(), it->second.end());
+		if (!status.ok())
+			return status;
+	}
+	// Merge back into time order
+	out->reserve(merged.size());
+	for (std::map<SymbolId, std::vector<Bar> >::iterator it = by_symbol.begin();
+		it != by_symbol.end(); ++it)
+	{
+		out->insert(out->end(), it->second.begin(), it->second.end());
+	}
+	std::sort(out->begin(), out->end(),
+		[](const Bar &a, const Bar &b) {
+			if (a.time != b.time)
+				return a.time < b.time;
+			return a.symbol_id < b.symbol_id;
+		});
 	return corrupt ? Status::Error(ErrorCode::CorruptData,
 		"one or more history range blocks are corrupt") : Status::Ok();
 }
