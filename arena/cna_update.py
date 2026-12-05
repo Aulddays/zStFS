@@ -14,6 +14,7 @@ def main(argv):
     tmstart = time.time()
     isschedule = len(argv) > 1 and argv[1] == "schedule"
     common.setup()
+    logging.info("Run in schedule:", isschedule)
     cna_date(isschedule)
     
     stats = [None] * 4
@@ -96,16 +97,12 @@ def cna_date(wait_ready=False):
             _cna_date = end_date
         logging.info("CNA open date: %s", _cna_date)
         if _cna_date != end_date and wait_ready:
-            # get local store date
-            regdata = common.get_bar("cna", "sh000001", "daily")
-            # print(regdata)
-            if len(regdata) > 0:
-                regdate = regdata["time"]
-                logging.info("CNA store date: %s", regdate)
-                if time.time() > tmstart and time.time() < tmstart + 7200 and regdate >= _cna_date:
-                    logging.info("No new data. Wait 5 min...")
-                    time.sleep(300)
-                    continue
+            # check calendar
+            import cna_calendar
+            if cna_calendar.isopen(end_date) and time.time() > tmstart and time.time() < tmstart + 7200:
+                logging.info("New data not ready. Wait 5 min...")
+                time.sleep(300)
+                continue
         break
 
 def cna_index_list():

@@ -128,7 +128,7 @@ def delete_symbol(market, code):
 # bars
 # ----------------------------------------------------------------------
 
-def get_bar(market, code=None, symbol_id=None, frequency="daily", time=None):
+def get_bar(market, code=None, symbol_id=None, frequency="daily", time=""):
     """
     GET /v1/markets/<market>/bars - single bar lookup.
 
@@ -136,7 +136,7 @@ def get_bar(market, code=None, symbol_id=None, frequency="daily", time=None):
     If `time` is omitted the latest bar is returned.
     Returns the bar dict, or None if not found (404).
     """
-    url = f"{zstfsurl}/v1/markets/{market}/bars"
+    url = f"{zstfsurl}/v1/markets/{market}/bar"
     params = _bar_query_params(code, symbol_id, frequency)
     if time:
         params["time"] = time

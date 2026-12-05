@@ -321,54 +321,95 @@ Status History::get(const std::vector<SymbolId>& symbol_ids,
 	if (out == NULL) {
 		return Status::Error(ErrorCode::InvalidArgument, "history range output is required");
 	}
-	// Adjust weekend boundary dates to the nearest valid trading day.
-	// `begin` snaps forward (to Monday) so the range starts on the first
-	// trading day on or after the requested date.
-	// `end` snaps backward (to Friday) so the range ends on the last
-	// trading day on or before the requested date.
-	// Non-weekend dates are returned unchanged by nearest_trading_day.
-	std::string adjusted_begin = begin;
-	std::string adjusted_end = end;
-	if (frequency_ == Frequency::Daily)
+	TimeId begin_time_id = 0;
+	TimeId end_time_id = 0;
+	TimeId ignored_block_id = 0;
+	BlockOff ignored_block_offset = 0;
+	Status status = Status::Ok();
+
+	// Empty begin = start from earliest (time_id 0).
+	if (begin.empty())
+		begin_time_id = 0;
+	else
 	{
-		Status adj_status = calendar_.nearest_trading_day(begin, &adjusted_begin, 7, true);
-		if (!adj_status.ok())
-			return adj_status;
-		adj_status = calendar_.nearest_trading_day(end, &adjusted_end, 7, false);
-		if (!adj_status.ok())
-			return adj_status;
+		// Snap begin forward to the first trading day on or after the requested date.
+		std::string adjusted;
+		if (frequency_ == Frequency::Daily)
+			status = calendar_.nearest_trading_day(begin, &adjusted, 7, true);
+		else
+		{
+			std::string adj_date;
+			status = calendar_.nearest_trading_day(begin.substr(0, 8), &adj_date, 7, true);
+			if (status.ok())
+				adjusted = adj_date + begin.substr(8);
+		}
+		if (!status.ok())
+			return status;
+		status = ResolveTime(calendar_, frequency_, adjusted, &begin_time_id, &ignored_block_id, &ignored_block_offset);
+		if (!status.ok())
+			return status;
+	}
+
+	// Empty end = go to latest bar.
+	if (end.empty())
+	{
+		// Find latest time across all stores (same logic as single-bar get with empty time).
+		TimeId latest = 0;
+		bool found = false;
+		for (size_t i = 0; i < symbol_ids.size(); ++i)
+		{
+			TimeId sym_latest = 0;
+			if ((status = active_->latest_time(symbol_ids[i], &sym_latest)).ok())
+			{
+				if (sym_latest > latest)
+					latest = sym_latest;
+				found = true;
+			}
+			else if (status.code() != ErrorCode::NotFound)
+				return status;
+			if ((status = staging_->latest_time(symbol_ids[i], &sym_latest, latest)).ok())
+			{
+				if (sym_latest > latest)
+					latest = sym_latest;
+				found = true;
+			}
+			else if (status.code() != ErrorCode::NotFound)
+				return status;
+			if ((status = vault_->latest_time(symbol_ids[i], &sym_latest, latest)).ok())
+			{
+				if (sym_latest > latest)
+					latest = sym_latest;
+				found = true;
+			}
+			else if (status.code() != ErrorCode::NotFound)
+				return status;
+		}
+		if (!found)
+		{
+			out->clear();
+			return Status::Ok();
+		}
+		end_time_id = latest;
 	}
 	else
 	{
-		// For hourly frequencies, adjust the date part (first 8 chars) and
-		// preserve the intraday slot portion.
-		const std::string begin_date = begin.substr(0, 8);
-		const std::string end_date = end.substr(0, 8);
-		std::string adj_begin_date;
-		std::string adj_end_date;
-		Status adj_status = calendar_.nearest_trading_day(begin_date, &adj_begin_date, 7, true);
-		if (!adj_status.ok())
-			return adj_status;
-		adj_status = calendar_.nearest_trading_day(end_date, &adj_end_date, 7, false);
-		if (!adj_status.ok())
-			return adj_status;
-		adjusted_begin = adj_begin_date + (begin.size() > 8 ? begin.substr(8) : "");
-		adjusted_end = adj_end_date + (end.size() > 8 ? end.substr(8) : "");
-	}
-
-	TimeId begin_time_id = 0;
-	TimeId ignored_block_id = 0;
-	BlockOff ignored_block_offset = 0;
-	Status status = ResolveTime(calendar_, frequency_, adjusted_begin,
-						&begin_time_id, &ignored_block_id, &ignored_block_offset);
-	if (!status.ok()) {
-		return status;
-	}
-	TimeId end_time_id = 0;
-	status = ResolveTime(calendar_, frequency_, adjusted_end,
-						&end_time_id, &ignored_block_id, &ignored_block_offset);
-	if (!status.ok()) {
-		return status;
+		// Snap end backward to the last trading day on or before the requested date.
+		std::string adjusted;
+		if (frequency_ == Frequency::Daily)
+			status = calendar_.nearest_trading_day(end, &adjusted, 7, false);
+		else
+		{
+			std::string adj_date;
+			status = calendar_.nearest_trading_day(end.substr(0, 8), &adj_date, 7, false);
+			if (status.ok())
+				adjusted = adj_date + end.substr(8);
+		}
+		if (!status.ok())
+			return status;
+		status = ResolveTime(calendar_, frequency_, adjusted,
+			&end_time_id, &ignored_block_id, &ignored_block_offset);
+		if (!status.ok())
+			return status;
 	}
 	if (begin_time_id > end_time_id) {
 		return Status::Error(ErrorCode::InvalidArgument, "history range begins after it ends");

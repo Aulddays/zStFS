@@ -771,9 +771,17 @@ HttpResponse HandleRequest(zstfs::Markets* markets, const HttpRequest& request) 
 	}
 
 	// POST /v1/markets/<market>/bars
-	// GET  /v1/markets/<market>/bars?symbol_id=<id>|code=<code>&frequency=<daily|hourly>&time=<time>|begin=<time>&end=<time>[&adjust=raw|forward|backward]
-	if (parts.size() != 4 || parts[3] != "bars") return LoggedError(404, "endpoint not found");
+	// Range-based get:
+	// GET  /v1/markets/<market>/bars?symbol_id=<id>|code=<code>&frequency=<daily|hourly>[&begin=<time>][&end=<time>][&adjust=raw|qfq|hfq]
+	// Get single bar:
+	// GET  /v1/markets/<market>/bar?symbol_id=<id>|code=<code>&frequency=<daily|hourly>[&time=<time>]
+	if (parts.size() != 4 || (parts[3] != "bars" && parts[3] != "bar"))
+		return LoggedError(404, "endpoint not found");
+	const bool is_single_bar = (parts[3] == "bar");
+
 	if (request.method == "POST") {
+		if (is_single_bar)
+			return LoggedError(405, "method not allowed");
 		json payload;
 		try {
 			payload = json::parse(request.body);
@@ -846,23 +854,27 @@ HttpResponse HandleRequest(zstfs::Markets* markets, const HttpRequest& request) 
 	}
 	it = query.find("frequency");
 	zstfs::Frequency frequency = zstfs::Frequency::Daily;
-	if (it == query.end() || !ParseFrequency(it->second, &frequency)) return LoggedError(400, "frequency is required");
-	it = query.find("adjust");
-	zstfs::AdjustMode adjust = zstfs::AdjustMode::Raw;
-	if (it != query.end() && !ParseAdjust(it->second, &adjust)) return LoggedError(400, "adjust is invalid");
-	it = query.find("time");
-	const bool has_time = it != query.end() && !it->second.empty();
-	const std::string begin = query.count("begin") ? query.find("begin")->second : "";
-	const std::string end = query.count("end") ? query.find("end")->second : "";
-	if (has_time || (begin.empty() && end.empty()))
+	if (it == query.end() || !ParseFrequency(it->second, &frequency))
+		return LoggedError(400, "frequency is required");
+
+	if (is_single_bar)
 	{
-		// Single-bar lookup: explicit time, or latest when neither time nor range is given.
+		std::string time_str;
+		it = query.find("time");
+		if (it != query.end()) time_str = it->second;
 		zstfs::Bar bar = {};
-		status = market->history(frequency).get(symbol_id, has_time ? it->second : "", &bar);
+		status = market->history(frequency).get(symbol_id, time_str, &bar);
 		if (!status.ok()) return ErrorResponse(StatusCode(status), status.message());
 		return OkJson(json{{"bar", BarJson(bar)}}.dump());
 	}
-	if (begin.empty() || end.empty()) return LoggedError(400, "begin and end are required");
+
+	// Range query: begin and end are both optional (empty = unbounded)
+	it = query.find("adjust");
+	zstfs::AdjustMode adjust = zstfs::AdjustMode::Raw;
+	if (it != query.end() && !ParseAdjust(it->second, &adjust))
+		return LoggedError(400, "adjust is invalid");
+	const std::string begin = query.count("begin") ? query.find("begin")->second : "";
+	const std::string end = query.count("end") ? query.find("end")->second : "";
 	std::vector<zstfs::Bar> bars;
 	status = market->history(frequency).get(symbol_id, begin, end, adjust, &bars);
 	if (!status.ok()) return ErrorResponse(StatusCode(status), status.message());

@@ -181,10 +181,8 @@ def put_symbols(records, market):
         raise
 
 
-def get_bar(market, code, frequency, time=None):
-    url = f"{zstfsurl}/v1/markets/{market}/bars?code={code}&frequency={frequency}"
-    if isinstance(time, str) and time != "":
-        url += f"&time={time}"
+def get_bar(market, code, frequency, time=""):
+    url = f"{zstfsurl}/v1/markets/{market}/bar?code={code}&frequency={frequency}&time={time}"
     try:
         with httpx.Client(timeout=10) as client:
             resp = client.get(url)
@@ -202,10 +200,10 @@ def get_bar(market, code, frequency, time=None):
         raise
 
 
-def get_bars(market, code, frequency, start_date, end_date):
+def get_bars(market, code, frequency, start_date="", end_date=""):
     url = f"{zstfsurl}/v1/markets/{market}/bars?code={code}&frequency={frequency}&begin={start_date}&end={end_date}"
     try:
-        with httpx.Client(timeout=10) as client:
+        with httpx.Client(timeout=20) as client:
             resp = client.get(url)
             if resp.status_code == 404:
                 return []
