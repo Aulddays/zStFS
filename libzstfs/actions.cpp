@@ -390,9 +390,26 @@ Status Actions::remove(SymbolId symbol_id, const std::string &external_event_key
 }
 
 // =============================================================================
-// Bar adjustment — proportional model: P_adjusted = P_raw * factor.
-// Cash dividends use previous bar's close as the ex-eve reference price.
+// Bar adjustment — supports two models:
+//
+// Proportional (等比例): P_adjusted = P_raw * factor.
+//   Cash dividends / rights issues use the reference close price to derive a
+//   proportional factor.  This is the industry standard for backtesting.
+//
+// Affine (等额/仿射): P_qfq = (P_raw - offset) / factor
+//                    P_hfq = P_raw * factor + offset
+//   Stock-like actions (split, dividend) change factor (等比例).
+//   Cash dividends add/subtract an absolute amount (等额).
+//   Affine adjustments are fully determined by action parameters — no reference
+//   bar price is needed, so they work correctly through suspensions / gaps.
+//
+// QFQ (前复权): align to last bar in range, walk backward.
+// HFQ (后复权): align to first bar in range, walk forward.
+//
 // Actions are sorted by effective_date, so adjust_range walks them in O(n+m).
+// The QFQ / QFQAffine branches share one reverse loop; HFQ / HFQAffine share
+// one forward loop.  The is_affine flag selects the math inside — the loop
+// structure and two-pointer scan are fully reused.
 
 Status Actions::adjust_range(SymbolId symbol_id, AdjustMode mode,
 	std::vector<Bar>::iterator begin, std::vector<Bar>::iterator end) const
@@ -412,12 +429,15 @@ Status Actions::adjust_range(SymbolId symbol_id, AdjustMode mode,
 
 	double price_factor = 1.0;
 	double vol_factor = 1.0;
+	double cash_offset = 0.0;  // only used in affine model
 
-	if (mode == AdjustMode::QFQ)
+	if (mode == AdjustMode::QFQ || mode == AdjustMode::QFQAffine)
 	{
+		bool is_affine = (mode == AdjustMode::QFQAffine);
+
 		// QFQ: align to last bar in range. Walk backward, factor starts at 1.0.
-		// Split-like: ratio = 1/factor (no reference price needed).
-		// Cash/rights: use current bar's close as ex-eve reference; skip if unavailable.
+		// Proportional: P_qfq = P_raw * price_factor
+		// Affine:       P_qfq = (P_raw - cash_offset) / price_factor
 		size_t ai = actions.size();
 		for (std::vector<Bar>::reverse_iterator it = std::vector<Bar>::reverse_iterator(end);
 			it != std::vector<Bar>::reverse_iterator(begin); ++it)
@@ -431,43 +451,78 @@ Status Actions::adjust_range(SymbolId symbol_id, AdjustMode mode,
 				case ActionType::Split:
 				case ActionType::StockDividend:
 				case ActionType::ReverseSplit:
-					price_factor /= action.factor;
+					if (is_affine)
+					{
+						price_factor *= action.factor;
+						cash_offset *= action.factor;
+					}
+					else
+					{
+						price_factor /= action.factor;
+					}
 					vol_factor *= action.factor;
 					break;
 				case ActionType::CashDividend:
-					if (it->state == BarState::Normal && it->close > 0.0)
+					if (is_affine)
 					{
-						// QFQ: P_qfq = P_raw * (prev_close - cash) / prev_close
+						// Affine: cash dividend is absolute — offset += cash.
+						// No reference price needed.
+						cash_offset += action.cash_value;
+					}
+					else if (it->state == BarState::Normal && it->close > 0.0)
+					{
+						// Proportional: derive factor from ex-eve close.
 						price_factor *= (it->close - action.cash_value) / it->close;
 					}
 					break;
 				case ActionType::RightsIssue:
-					if (it->state == BarState::Normal && it->close > 0.0)
 					{
 						double ratio = action.factor - 1.0;
 						double cash_contrib = action.cash_value * ratio;
-						// QFQ: P_qfq = P_raw * (prev_close + cash_contrib) / prev_close / factor
-						price_factor *= (it->close + cash_contrib) / it->close / action.factor;
-						vol_factor *= action.factor;
+						if (is_affine)
+						{
+							// Affine: factor scales by f, offset shifts by
+							// subscription cash contribution per old share.
+							price_factor *= action.factor;
+							cash_offset = cash_offset * action.factor - cash_contrib;
+							vol_factor *= action.factor;
+						}
+						else if (it->state == BarState::Normal && it->close > 0.0)
+						{
+							price_factor *= (it->close + cash_contrib) / it->close / action.factor;
+							vol_factor *= action.factor;
+						}
 					}
 					break;
 				}
 			}
 			if (it->state == BarState::Normal)
 			{
-				it->open *= price_factor;
-				it->high *= price_factor;
-				it->low *= price_factor;
-				it->close *= price_factor;
+				if (is_affine)
+				{
+					it->open = (it->open - cash_offset) / price_factor;
+					it->high = (it->high - cash_offset) / price_factor;
+					it->low = (it->low - cash_offset) / price_factor;
+					it->close = (it->close - cash_offset) / price_factor;
+				}
+				else
+				{
+					it->open *= price_factor;
+					it->high *= price_factor;
+					it->low *= price_factor;
+					it->close *= price_factor;
+				}
 				it->volume *= vol_factor;
 			}
 		}
 	}
-	else if (mode == AdjustMode::HFQ)
+	else if (mode == AdjustMode::HFQ || mode == AdjustMode::HFQAffine)
 	{
+		bool is_affine = (mode == AdjustMode::HFQAffine);
+
 		// HFQ: align to first bar in range. Walk forward, factor starts at 1.0.
-		// Split-like: ratio = factor (no reference price needed).
-		// Cash/rights: use previous bar's close as reference; skip if unavailable.
+		// Proportional: P_hfq = P_raw * price_factor
+		// Affine:       P_hfq = P_raw * price_factor + cash_offset
 		size_t ai = 0;
 		double prev_raw_close = 0.0;
 		bool has_prev = false;
@@ -483,24 +538,41 @@ Status Actions::adjust_range(SymbolId symbol_id, AdjustMode mode,
 				case ActionType::Split:
 				case ActionType::StockDividend:
 				case ActionType::ReverseSplit:
+					// In affine HFQ: factor *= f, offset unchanged.
+					// (offset stays in "original" units; factor scales the price.)
 					price_factor *= action.factor;
 					vol_factor /= action.factor;
 					break;
 				case ActionType::CashDividend:
-					if (has_prev && prev_raw_close > 0.0)
+					if (is_affine)
 					{
-						// HFQ: P_hfq = P_raw * prev_close / (prev_close - cash)
+						// Affine: cash dividend is absolute — shift offset upward
+						// by cash * current_factor (offset is in final units).
+						cash_offset += action.cash_value * price_factor;
+					}
+					else if (has_prev && prev_raw_close > 0.0)
+					{
+						// Proportional: derive factor from previous close.
 						price_factor *= prev_raw_close / (prev_raw_close - action.cash_value);
 					}
 					break;
 				case ActionType::RightsIssue:
-					if (has_prev && prev_raw_close > 0.0)
 					{
 						double ratio = action.factor - 1.0;
 						double cash_contrib = action.cash_value * ratio;
-						// HFQ: P_hfq = P_raw * (prev_close * factor - cash_contrib) / prev_close
-						price_factor *= (prev_raw_close * action.factor - cash_contrib) / prev_raw_close;
-						vol_factor /= action.factor;
+						if (is_affine)
+						{
+							// Affine: factor *= f, offset shifted by subscription
+							// cash contribution in final units.
+							cash_offset -= cash_contrib * price_factor;
+							price_factor *= action.factor;
+							vol_factor /= action.factor;
+						}
+						else if (has_prev && prev_raw_close > 0.0)
+						{
+							price_factor *= (prev_raw_close * action.factor - cash_contrib) / prev_raw_close;
+							vol_factor /= action.factor;
+						}
 					}
 					break;
 				}
@@ -508,10 +580,20 @@ Status Actions::adjust_range(SymbolId symbol_id, AdjustMode mode,
 			}
 			if (is_normal)
 			{
-				it->open *= price_factor;
-				it->high *= price_factor;
-				it->low *= price_factor;
-				it->close *= price_factor;
+				if (is_affine)
+				{
+					it->open = it->open * price_factor + cash_offset;
+					it->high = it->high * price_factor + cash_offset;
+					it->low = it->low * price_factor + cash_offset;
+					it->close = it->close * price_factor + cash_offset;
+				}
+				else
+				{
+					it->open *= price_factor;
+					it->high *= price_factor;
+					it->low *= price_factor;
+					it->close *= price_factor;
+				}
 				it->volume *= vol_factor;
 			}
 			if (is_normal)

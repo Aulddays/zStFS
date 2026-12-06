@@ -241,6 +241,8 @@ bool ParseAdjust(const std::string& value, zstfs::AdjustMode* output) {
 	if (value.empty() || value == "raw") *output = zstfs::AdjustMode::Raw;
 	else if (value == "qfq" || value == "forward") *output = zstfs::AdjustMode::QFQ;
 	else if (value == "hfq" || value == "backward") *output = zstfs::AdjustMode::HFQ;
+	else if (value == "qfq-affine" || value == "qfqa") *output = zstfs::AdjustMode::QFQAffine;
+	else if (value == "hfq-affine" || value == "hfqa") *output = zstfs::AdjustMode::HFQAffine;
 	else return false;
 	return true;
 }

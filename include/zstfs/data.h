@@ -47,8 +47,10 @@ enum class ActionType {
 
 enum class AdjustMode {
 	Raw,
-	QFQ,	// 前复权 / Forward adjusted
-	HFQ	// 后复权 / Backward adjusted
+	QFQ,		// 前复权 / Forward adjusted (proportional)
+	HFQ,		// 后复权 / Backward adjusted (proportional)
+	QFQAffine,	// 前复权-等额 / Forward adjusted (affine model)
+	HFQAffine,	// 后复权-等额 / Backward adjusted (affine model)
 };
 
 enum class FieldId {
