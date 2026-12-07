@@ -9,7 +9,6 @@
 
 #include <algorithm>
 #include <cerrno>
-#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -792,9 +791,9 @@ static void InsertCompressedCache(CacheStoreType store_type, uint64_t runtime_ma
 static bool GetCompressedCache(CacheStoreType store_type, uint64_t runtime_market_id,
 	Frequency frequency, uint32_t segment_id, uint64_t offset, std::vector<uint8_t>* bytes);
 static void InsertStagingDecodedCache(uint64_t runtime_market_id, Frequency frequency,
-	uint32_t segment_id, uint64_t page_offset, const std::vector<ParsedStagingRecord>& records);
+	uint32_t segment_id, uint64_t page_offset, SymbolId symbol_id, const ParsedStagingRecord &record);
 static bool GetStagingDecodedCache(uint64_t runtime_market_id, Frequency frequency,
-	uint32_t segment_id, uint64_t page_offset, std::vector<ParsedStagingRecord>* records);
+	uint32_t segment_id, uint64_t page_offset, SymbolId symbol_id, ParsedStagingRecord *record);
 
 // =============================================================================
 // Staging Pages and Index
@@ -1000,14 +999,14 @@ static Status SerializeStagingPage(uint32_t page_id,
 	return Status::Ok();
 }
 
-static Status ParseStagingPage(const Calendar& calendar,
-				       Frequency frequency,
-				       const std::vector<uint8_t>& bytes,
-				       std::vector<ParsedStagingRecord>* records,
-				       uint32_t* page_id) {
-	if (records == NULL || page_id == NULL || bytes.size() < kStagingPageHeaderBytes) {
+// Parse a staging page: decode records matching symbol_filter (empty = all).
+Status StagingStore::ParseStagingPage(const std::vector<uint8_t> &bytes,
+	const std::set<SymbolId> &symbol_filter, bool use_decoded_cache,
+	uint32_t segment_id, uint64_t page_offset,
+	std::vector<ParsedStagingRecord> *records, uint32_t *page_id) const
+{
+	if (records == NULL || page_id == NULL || bytes.size() < kStagingPageHeaderBytes)
 		return Status::Error(ErrorCode::CorruptData, "truncated staging page");
-	}
 	size_t cursor = 0;
 	uint8_t magic[4] = {};
 	uint8_t version = 0;
@@ -1024,78 +1023,95 @@ static Status ParseStagingPage(const Calendar& calendar,
 		!GetU16(bytes, &cursor, &reserved) || !GetU64(bytes, &cursor, &stored_page_id) ||
 		!GetU32(bytes, &cursor, &count) ||
 		!GetU32(bytes, &cursor, &directory_size) || !GetU32(bytes, &cursor, &payload_size) ||
-		version != kStagingVersion || stored_frequency != static_cast<uint8_t>(frequency) ||
+		version != kStagingVersion || stored_frequency != static_cast<uint8_t>(frequency_) ||
 		reserved != 0 || stored_page_id == 0 ||
 		stored_page_id > std::numeric_limits<uint32_t>::max() || count == 0 ||
-		kStagingPageHeaderBytes + static_cast<size_t>(directory_size) + payload_size != bytes.size()) {
+		kStagingPageHeaderBytes + static_cast<size_t>(directory_size) + payload_size != bytes.size())
+	{
 		return Status::Error(ErrorCode::CorruptData, "invalid staging page header");
 	}
 	*page_id = static_cast<uint32_t>(stored_page_id);
 	const size_t directory_end = cursor + directory_size;
 	const size_t payload_start = directory_end;
 	records->clear();
-	records->reserve(count);
-	for (uint32_t record_index = 0; record_index < count; ++record_index) {
+	records->reserve(symbol_filter.empty() ? count : symbol_filter.size());
+	for (uint32_t record_index = 0; record_index < count; ++record_index)
+	{
 		uint32_t symbol_id = 0;
 		uint32_t block_id = 0;
 		uint16_t position_count = 0;
 		uint64_t day_presence = 0;
 		uint16_t present_size = 0;
-		uint16_t frame_count = 0;
 		if (!GetU32(bytes, &cursor, &symbol_id) || !GetU32(bytes, &cursor, &block_id) ||
 			!GetU16(bytes, &cursor, &position_count) || !GetU64(bytes, &cursor, &day_presence) ||
 			!GetU16(bytes, &cursor, &present_size) || symbol_id == kInvalidSymbolId ||
 			position_count == 0 || present_size != (position_count + 7) / 8 ||
-			cursor + present_size > directory_end) {
+			cursor + present_size > directory_end)
+		{
 			return Status::Error(ErrorCode::CorruptData, "invalid staging record directory");
 		}
 		std::vector<uint8_t> present(bytes.begin() + cursor, bytes.begin() + cursor + present_size);
 		cursor += present_size;
-		if (!GetU16(bytes, &cursor, &frame_count) || frame_count == 0) {
+		uint16_t frame_count = 0;
+		if (!GetU16(bytes, &cursor, &frame_count) || frame_count == 0)
 			return Status::Error(ErrorCode::CorruptData, "staging record has no frames");
-		}
-		if (frame_count != 1) {
+		if (frame_count != 1)
 			return Status::Error(ErrorCode::CorruptData, "staging record must contain one bar block frame");
-		}
-		uint32_t offset = 0;
-		uint32_t length = 0;
-		if (!GetU32(bytes, &cursor, &offset) || !GetU32(bytes, &cursor, &length) ||
-			offset > payload_size || length > payload_size - offset) {
+		uint32_t frame_offset = 0;
+		uint32_t frame_length = 0;
+		if (!GetU32(bytes, &cursor, &frame_offset) || !GetU32(bytes, &cursor, &frame_length) ||
+			frame_offset > payload_size || frame_length > payload_size - frame_offset)
+		{
 			return Status::Error(ErrorCode::CorruptData, "invalid staging frame locator");
 		}
-		BarBlockFrame frame;
-		frame.bytes.assign(bytes.begin() + payload_start + offset,
-			bytes.begin() + payload_start + offset + length);
-		std::vector<BlockBar> positions;
-		Status status = DecodeBarBlockFrame(frame, &positions);
-		if (!status.ok()) {
-			return status;
+		// Skip symbols not in filter (fast path for range queries).
+		if (!symbol_filter.empty() && symbol_filter.find(symbol_id) == symbol_filter.end())
+			continue;
+		ParsedStagingRecord rec;
+		bool cached = false;
+		if (use_decoded_cache &&
+			GetStagingDecodedCache(runtime_market_id_, frequency_, segment_id, page_offset, symbol_id, &rec))
+		{
+			cached = true;
 		}
-		if (positions.size() != position_count) {
-			return Status::Error(ErrorCode::CorruptData, "staging bar block position count mismatch");
-		}
-		std::vector<TimeId> time_ids;
-		status = StagingTimeIds(calendar, frequency, block_id, position_count, &time_ids);
-		if (!status.ok()) {
-			return status;
-		}
-		ParsedStagingRecord parsed = {};
-		parsed.block.key.symbol_id = symbol_id;
-		parsed.block.key.time_block_id = block_id;
-		parsed.block.day_presence = day_presence;
-		parsed.block.positions = positions;
-		parsed.frame_bytes = frame.bytes;
-		for (size_t offset = 0; offset < positions.size(); ++offset) {
-			if ((present[offset / 8] & static_cast<uint8_t>(1U << (offset % 8))) != 0) {
-				ActiveBar bar = {symbol_id, time_ids[offset], positions[offset]};
-				parsed.bars.push_back(bar);
+		if (!cached)
+		{
+			BarBlockFrame frame;
+			frame.bytes.assign(bytes.begin() + payload_start + frame_offset,
+				bytes.begin() + payload_start + frame_offset + frame_length);
+			std::vector<BlockBar> positions;
+			Status status = DecodeBarBlockFrame(frame, &positions);
+			if (!status.ok())
+				return status;
+			if (positions.size() != position_count)
+				return Status::Error(ErrorCode::CorruptData, "staging bar block position count mismatch");
+			std::vector<TimeId> time_ids;
+			status = StagingTimeIds(calendar_, frequency_, block_id, position_count, &time_ids);
+			if (!status.ok())
+				return status;
+			rec.block.key.symbol_id = symbol_id;
+			rec.block.key.time_block_id = block_id;
+			rec.block.day_presence = day_presence;
+			rec.block.positions = positions;
+			rec.frame_bytes = frame.bytes;
+			for (size_t i = 0; i < positions.size(); ++i)
+			{
+				if ((present[i / 8] & static_cast<uint8_t>(1U << (i % 8))) != 0)
+				{
+					ActiveBar bar = {symbol_id, time_ids[i], positions[i]};
+					rec.bars.push_back(bar);
+				}
+			}
+			if (use_decoded_cache)
+			{
+				InsertStagingDecodedCache(runtime_market_id_, frequency_, segment_id,
+					page_offset, symbol_id, rec);
 			}
 		}
-		records->push_back(parsed);
+		records->push_back(rec);
 	}
-	if (cursor != directory_end) {
+	if (cursor != directory_end)
 		return Status::Error(ErrorCode::CorruptData, "trailing staging directory bytes");
-	}
 	return Status::Ok();
 }
 
@@ -1140,24 +1156,18 @@ Status StagingStore::load_page_bytes(uint32_t segment_id, uint64_t page_offset, 
 	return Status::Ok();
 }
 
+// Load page through caches; decode only symbols in filter (hot query path).
 Status StagingStore::load_page(uint32_t segment_id, uint64_t page_offset, uint32_t page_length,
-					 std::vector<ParsedStagingRecord>* records) const {
-	// First try the decoded page cache.
-	if (GetStagingDecodedCache(runtime_market_id_, frequency_, segment_id, page_offset, records)) {
-		return Status::Ok();
-	}
+	const std::set<SymbolId> &symbol_filter, std::vector<ParsedStagingRecord> *records) const
+{
 	std::vector<uint8_t> page_bytes;
 	Status status = load_page_bytes(segment_id, page_offset, page_length, &page_bytes);
-	if (!status.ok()) {
+	if (!status.ok())
 		return status;
-	}
 	uint32_t page_id = 0;
-	status = ParseStagingPage(calendar_, frequency_, page_bytes, records, &page_id);
-	if (!status.ok()) {
-		return status;
-	}
-	InsertStagingDecodedCache(runtime_market_id_, frequency_, segment_id, page_offset, *records);
-	return Status::Ok();
+	// Filter by symbol and use decoded cache.
+	return ParseStagingPage(page_bytes, symbol_filter, !symbol_filter.empty(),
+		segment_id, page_offset, records, &page_id);
 }
 
 Status StagingStore::load() {
@@ -1282,7 +1292,8 @@ Status StagingStore::load() {
 			std::vector<uint8_t> page(segment.begin() + offset, segment.begin() + offset + page_length);
 			std::vector<ParsedStagingRecord> parsed;
 			uint32_t page_id = 0;
-			Status status = ParseStagingPage(calendar_, frequency_, page, &parsed, &page_id);
+			Status status = ParseStagingPage(page, {}, false, segment_id,
+				static_cast<uint64_t>(offset), &parsed, &page_id);
 			if (!status.ok()) {
 				return status;
 			}
@@ -1463,7 +1474,7 @@ Status StagingStore::accept(const std::vector<StockTimeBlock>& blocks,
 		}
 		std::vector<ParsedStagingRecord> parsed;
 		uint32_t parsed_page_id = 0;
-		status = ParseStagingPage(calendar_, frequency_, page_bytes, &parsed, &parsed_page_id);
+		status = ParseStagingPage(page_bytes, {}, false, current_segment_id_, offset, &parsed, &parsed_page_id);
 		if (!status.ok() || parsed.size() != pages[page].size()) {
 			return !status.ok() ? status : Status::Error(ErrorCode::CorruptData,
 				"staging page record count changed");
@@ -1662,7 +1673,7 @@ Status StagingStore::flush_pending_page()
 	// Verify by parsing back the page we just wrote.
 	std::vector<ParsedStagingRecord> parsed;
 	uint32_t parsed_page_id = 0;
-	status = ParseStagingPage(calendar_, frequency_, page_bytes, &parsed, &parsed_page_id);
+	status = ParseStagingPage(page_bytes, {}, false, current_segment_id_, offset, &parsed, &parsed_page_id);
 	if (!status.ok() || parsed.size() != page_records.size())
 	{
 		return !status.ok() ? status : Status::Error(ErrorCode::CorruptData,
@@ -1727,19 +1738,24 @@ Status StagingStore::get(SymbolId symbol_id, TimeId time_id, BlockBar* out) cons
 	const IndexEntry *entry = find_entry(block_id, symbol_id);
 	if (entry == NULL)
 		return Status::Error(ErrorCode::NotFound, "staged bar was not found");
+	std::set<SymbolId> filter;
+	filter.insert(symbol_id);
 	std::vector<ParsedStagingRecord> records;
 	Status status = load_page(entry->locator.segment_id, entry->locator.page_offset,
-		entry->locator.page_length, &records);
-	if (!status.ok()) {
+		entry->locator.page_length, filter, &records);
+	if (!status.ok())
 		return status;
-	}
-	if (entry->locator.record_index >= records.size())
-		return Status::Error(ErrorCode::CorruptData, "staging record index out of range");
-	const ParsedStagingRecord& record = records[entry->locator.record_index];
-	for (size_t i = 0; i < record.bars.size(); ++i) {
-		if (record.bars[i].time_id == time_id) {
-			*out = record.bars[i].bar;
-			return Status::Ok();
+	for (size_t r = 0; r < records.size(); ++r)
+	{
+		if (records[r].block.key.symbol_id != symbol_id)
+			continue;
+		for (size_t i = 0; i < records[r].bars.size(); ++i)
+		{
+			if (records[r].bars[i].time_id == time_id)
+			{
+				*out = records[r].bars[i].bar;
+				return Status::Ok();
+			}
 		}
 	}
 	return Status::Error(ErrorCode::NotFound, "staged bar was not found");
@@ -1793,7 +1809,7 @@ Status StagingStore::range(const std::vector<SymbolId>& symbol_ids,
 			}
 			std::vector<ParsedStagingRecord> records;
 			Status status = load_page(entry->locator.segment_id,
-				entry->locator.page_offset, entry->locator.page_length, &records);
+				entry->locator.page_offset, entry->locator.page_length, requested, &records);
 			if (!status.ok()) {
 				return status;
 			}
@@ -1849,9 +1865,11 @@ Status StagingStore::latest_time(SymbolId symbol_id, TimeId *out, TimeId limit) 
 		const IndexEntry *entry = find_entry(*bi, symbol_id);
 		if (entry == NULL)
 			continue;
+		std::set<SymbolId> filter;
+		filter.insert(symbol_id);
 		std::vector<ParsedStagingRecord> records;
 		Status status = load_page(entry->locator.segment_id, entry->locator.page_offset,
-			entry->locator.page_length, &records);
+			entry->locator.page_length, filter, &records);
 		if (!status.ok())
 		{
 			return status;
@@ -1902,8 +1920,9 @@ Status StagingStore::snapshot(std::vector<StockTimeBlock>* blocks,
 		const std::pair<uint32_t, uint64_t> page_key(loc.segment_id, loc.page_offset);
 		if (visited_pages.insert(page_key).second) {
 			std::vector<ParsedStagingRecord> records;
+			std::set<SymbolId> empty_filter;
 			Status status = load_page(loc.segment_id, loc.page_offset,
-				loc.page_length, &records);
+				loc.page_length, empty_filter, &records);
 			if (!status.ok()) {
 				return status;
 			}
@@ -2135,14 +2154,17 @@ struct CachedVaultBlock {
 	std::vector<ActiveBar> bars;
 };
 
-// CachedStagingPage is one fully decoded staging page with all its records.
-struct CachedStagingPage {
+// CachedStagingRecord is one decoded staging record (per symbol).
+// Cache key: (runtime_market_id, frequency, segment_id, page_offset, symbol_id)
+struct CachedStagingRecord
+{
 	uint64_t runtime_market_id;
 	Frequency frequency;
 	uint32_t segment_id;
 	uint64_t page_offset;
+	SymbolId symbol_id;
 	uint64_t last_use;
-	std::vector<ParsedStagingRecord> records;
+	ParsedStagingRecord record;
 };
 
 struct VaultPendingBlock {
@@ -2174,7 +2196,8 @@ static size_t g_compressed_cache_size = 0;
 static size_t g_decoded_cache_size = 0;
 static std::vector<CachedPage> g_compressed_cache;
 static std::vector<CachedVaultBlock> g_vault_decoded_cache;
-static std::vector<CachedStagingPage> g_staging_decoded_cache;
+static std::vector<CachedStagingRecord> g_staging_decoded_cache;
+
 
 static std::string VaultSegmentPath(const std::string& path, uint32_t segment_id) {
 	char name[64];
@@ -2196,14 +2219,11 @@ static size_t VaultBarsBytes(const std::vector<ActiveBar>& bars) {
 	return bars.size() * sizeof(ActiveBar);
 }
 
-static size_t StagingPageDecodedBytes(const std::vector<ParsedStagingRecord>& records) {
-	size_t total = 0;
-	for (size_t i = 0; i < records.size(); ++i) {
-		total += records[i].bars.size() * sizeof(ActiveBar) +
-			records[i].block.positions.size() * sizeof(BlockBar) +
-			records[i].frame_bytes.size();
-	}
-	return total;
+static size_t StagingRecordDecodedBytes(const ParsedStagingRecord &rec)
+{
+	return rec.bars.size() * sizeof(ActiveBar) +
+		rec.block.positions.size() * sizeof(BlockBar) +
+		rec.frame_bytes.size();
 }
 
 // --- Compressed cache (shared: vault blobs + staging pages) ---
@@ -2286,7 +2306,7 @@ static void EvictOldestDecodedLocked() {
 		g_decoded_cache_size -= VaultBarsBytes(g_vault_decoded_cache[oldest_index].bars);
 		g_vault_decoded_cache.erase(g_vault_decoded_cache.begin() + oldest_index);
 	} else if (!is_vault && !g_staging_decoded_cache.empty()) {
-		g_decoded_cache_size -= StagingPageDecodedBytes(g_staging_decoded_cache[oldest_index].records);
+		g_decoded_cache_size -= StagingRecordDecodedBytes(g_staging_decoded_cache[oldest_index].record);
 		g_staging_decoded_cache.erase(g_staging_decoded_cache.begin() + oldest_index);
 	}
 }
@@ -2349,42 +2369,44 @@ static bool GetVaultDecodedCache(uint64_t runtime_market_id,
 // --- Staging decoded cache ---
 
 static void InsertStagingDecodedCache(uint64_t runtime_market_id,
-							  Frequency frequency,
-							  uint32_t segment_id,
-							  uint64_t page_offset,
-							  const std::vector<ParsedStagingRecord>& records) {
-	const size_t bytes = StagingPageDecodedBytes(records);
-	if (bytes > g_decoded_cache_limit) {
+		Frequency frequency, uint32_t segment_id, uint64_t page_offset, SymbolId symbol_id,
+		const ParsedStagingRecord &record)
+{
+	const size_t bytes = StagingRecordDecodedBytes(record);
+	if (bytes > g_decoded_cache_limit)
 		return;
-	}
 	std::lock_guard<std::mutex> lock(g_cache_mutex);
 	while (g_decoded_cache_size + bytes > g_decoded_cache_limit &&
-		(!g_vault_decoded_cache.empty() || !g_staging_decoded_cache.empty())) {
+		(!g_vault_decoded_cache.empty() || !g_staging_decoded_cache.empty()))
+	{
 		EvictOldestDecodedLocked();
 	}
-	CachedStagingPage entry = {};
+	CachedStagingRecord entry = {};
 	entry.runtime_market_id = runtime_market_id;
 	entry.frequency = frequency;
 	entry.segment_id = segment_id;
 	entry.page_offset = page_offset;
+	entry.symbol_id = symbol_id;
 	entry.last_use = ++g_cache_tick;
-	entry.records = records;
+	entry.record = record;
 	g_decoded_cache_size += bytes;
 	g_staging_decoded_cache.push_back(entry);
 }
 
-static bool GetStagingDecodedCache(uint64_t runtime_market_id,
-							Frequency frequency,
-							uint32_t segment_id,
-							uint64_t page_offset,
-							std::vector<ParsedStagingRecord>* records) {
+static bool GetStagingDecodedCache(uint64_t runtime_market_id, Frequency frequency,
+		uint32_t segment_id, uint64_t page_offset, SymbolId symbol_id,
+		ParsedStagingRecord *record)
+{
 	std::lock_guard<std::mutex> lock(g_cache_mutex);
-	for (size_t i = 0; i < g_staging_decoded_cache.size(); ++i) {
-		CachedStagingPage& entry = g_staging_decoded_cache[i];
+	for (size_t i = 0; i < g_staging_decoded_cache.size(); ++i)
+	{
+		CachedStagingRecord &entry = g_staging_decoded_cache[i];
 		if (entry.runtime_market_id == runtime_market_id && entry.frequency == frequency &&
-			entry.segment_id == segment_id && entry.page_offset == page_offset) {
+			entry.segment_id == segment_id && entry.page_offset == page_offset &&
+			entry.symbol_id == symbol_id)
+		{
 			entry.last_use = ++g_cache_tick;
-			*records = entry.records;
+			*record = entry.record;
 			return true;
 		}
 	}

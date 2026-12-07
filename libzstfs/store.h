@@ -243,7 +243,15 @@ private:
 	// Loads and decodes one page, returning its parsed records. Uses the
 	// shared decoded cache (and compressed cache as fallback).
 	Status load_page(uint32_t segment_id, uint64_t page_offset, uint32_t page_length,
-		std::vector<ParsedStagingRecord>* records) const;
+		const std::set<SymbolId> &symbol_filter,
+		std::vector<ParsedStagingRecord> *records) const;
+	// Parse a staging page. If symbol_filter is empty, decode all records;
+	// otherwise decode only records whose symbol_id is in the filter.
+	// If use_decoded_cache is true, consult/insert the per-symbol decoded cache.
+	Status ParseStagingPage(const std::vector<uint8_t> &bytes,
+		const std::set<SymbolId> &symbol_filter, bool use_decoded_cache,
+		uint32_t segment_id, uint64_t page_offset,
+		std::vector<ParsedStagingRecord> *records, uint32_t *page_id) const;
 	// Binary search index_ for (time_block_id, symbol_id). Returns the
 	// entry pointer or NULL if not found.
 	const IndexEntry *find_entry(TimeId time_block_id, SymbolId symbol_id) const;
