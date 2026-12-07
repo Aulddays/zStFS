@@ -22,6 +22,7 @@
 #include <sys/time.h>
 
 #include "asio.hpp"
+#include "json_out.h"
 #include "nlohmann-json/json.hpp"
 #include <zstfs/pe_log.h>
 
@@ -36,7 +37,11 @@ HttpResponse OkJson(const std::string& body) {
 }
 
 HttpResponse ErrorResponse(int code, const std::string& message) {
-	HttpResponse response = {code, "application/json", json{{"error", message}}.dump()};
+	JsonOut out(64 + message.size());
+	out.put("{\"error\":");
+	out.put_str(message);
+	out.put_char('}');
+	HttpResponse response = {code, "application/json", out.str()};
 	return response;
 }
 
@@ -459,10 +464,19 @@ std::string ActionTypeName(zstfs::ActionType type) {
 	return "unknown";
 }
 
-json ActionJson(const zstfs::Action& action) {
-	return json{{"external_event_key", action.external_event_key}, {"symbol_id", action.symbol_id},
-		{"effective_date", action.effective_date}, {"type", ActionTypeName(action.type)},
-		{"factor", action.factor}, {"cash_value", action.cash_value}};
+static void AppendActionJson(JsonOut &out, const zstfs::Action &action)
+{
+	out.put("{\"external_event_key\":");
+	out.put_str(action.external_event_key);
+	out.printf(",\"symbol_id\":%u,\"effective_date\":", action.symbol_id);
+	out.put_str(action.effective_date);
+	out.put(",\"type\":");
+	out.put_str(ActionTypeName(action.type));
+	out.put(",\"factor\":");
+	out.put_float(action.factor);
+	out.put(",\"cash_value\":");
+	out.put_float(action.cash_value);
+	out.put_char('}');
 }
 
 std::string FrequencyName(zstfs::Frequency frequency) {
@@ -481,56 +495,75 @@ std::string StateName(zstfs::BarState state) {
 	return "unknown";
 }
 
-json SymbolJson(const zstfs::Symbol& symbol) {
-	json result = {
-		{"id", symbol.id},
-		{"code", symbol.code},
-		{"name", symbol.name},
-		{"security_type", symbol.security_type},
-		{"exchange", symbol.exchange},
-		{"board", symbol.board},
-		{"industry", symbol.industry},
-		{"list_date", symbol.list_date},
-		{"delist_date", symbol.delist_date},
-		{"trade_state", symbol.trade_state},
-		{"share_capital", symbol.share_capital},
-		{"tradable_share", symbol.tradable_share},
-		{"state", symbol.state == zstfs::SymbolState::Active ? "active" : "retired"}
-	};
-	json aliases = json::array();
-	for (size_t i = 0; i < symbol.aliases.size(); ++i) {
-		aliases.push_back({
-			{"code", symbol.aliases[i].code},
-			{"begin_date", symbol.aliases[i].begin_date},
-			{"end_date", symbol.aliases[i].end_date}
-		});
+static void AppendSymbolJson(JsonOut &out, const zstfs::Symbol &symbol)
+{
+	out.printf("{\"id\":%u,\"code\":", symbol.id);
+	out.put_str(symbol.code);
+	out.put(",\"name\":");
+	out.put_str(symbol.name);
+	out.put(",\"security_type\":");
+	out.put_str(symbol.security_type);
+	out.put(",\"exchange\":");
+	out.put_str(symbol.exchange);
+	out.put(",\"board\":");
+	out.put_str(symbol.board);
+	out.put(",\"industry\":");
+	out.put_str(symbol.industry);
+	out.put(",\"list_date\":");
+	out.put_str(symbol.list_date);
+	out.put(",\"delist_date\":");
+	out.put_str(symbol.delist_date);
+	out.put(",\"trade_state\":");
+	out.put_str(symbol.trade_state);
+	out.printf(",\"share_capital\":%llu,\"tradable_share\":%llu,\"state\":",
+		static_cast<unsigned long long>(symbol.share_capital),
+		static_cast<unsigned long long>(symbol.tradable_share));
+	out.put_str(symbol.state == zstfs::SymbolState::Active ? "active" : "retired");
+	out.put(",\"aliases\":[");
+	for (size_t i = 0; i < symbol.aliases.size(); ++i)
+	{
+		if (i > 0)
+			out.put_char(',');
+		out.put("{\"code\":");
+		out.put_str(symbol.aliases[i].code);
+		out.put(",\"begin_date\":");
+		out.put_str(symbol.aliases[i].begin_date);
+		out.put(",\"end_date\":");
+		out.put_str(symbol.aliases[i].end_date);
+		out.put_char('}');
 	}
-	result["aliases"] = aliases;
-	return result;
+	out.put("]}");
 }
 
-json BarJson(const zstfs::Bar& bar) {
-	json result = {
-		{"symbol_id", bar.symbol_id},
-		{"frequency", FrequencyName(bar.frequency)},
-		{"time", bar.time},
-		{"state", StateName(bar.state)}
-	};
-	if (bar.state == zstfs::BarState::Normal) {
-		result["open"] = bar.open;
-		result["high"] = bar.high;
-		result["low"] = bar.low;
-		result["close"] = bar.close;
-		result["volume"] = bar.volume;
+static void AppendBarJson(JsonOut &out, const zstfs::Bar &bar)
+{
+	out.printf("{\"symbol_id\":%u,\"frequency\":", bar.symbol_id);
+	out.put_str(FrequencyName(bar.frequency));
+	out.put(",\"time\":");
+	out.put_str(bar.time);
+	out.put(",\"state\":");
+	out.put_str(StateName(bar.state));
+	if (bar.state == zstfs::BarState::Normal)
+	{
+		out.put(",\"open\":");
+		out.put_float(bar.open);
+		out.put(",\"high\":");
+		out.put_float(bar.high);
+		out.put(",\"low\":");
+		out.put_float(bar.low);
+		out.put(",\"close\":");
+		out.put_float(bar.close);
+		out.put(",\"volume\":");
+		out.put_float(bar.volume);
 	}
-	return result;
+	out.put_char('}');
 }
 
 HttpResponse HandleRequest(zstfs::Markets* markets, const HttpRequest& request) {
 	// GET /v1/health
 	const std::vector<std::string> parts = PathParts(request.target);
 	if (parts.size() == 2 && parts[0] == "v1" && parts[1] == "health" && request.method == "GET") {
-		return OkJson(json{{"status", "ok"}}.dump());
+		return OkJson(std::string("{\"status\":\"ok\"}"));
 	}
 
 	// /v1/stage
@@ -545,7 +578,9 @@ HttpResponse HandleRequest(zstfs::Markets* markets, const HttpRequest& request) 
 			local->tm_year + 1900, local->tm_mon + 1, local->tm_mday);
 		zstfs::Status status = markets->seal_all_before(today, kStageTradingDaysBack);
 		if (!status.ok()) return ErrorResponse(StatusCode(status), status.message());
-		return OkJson(json{{"trading_days_back", kStageTradingDaysBack}}.dump());
+		JsonOut out(32);
+		out.printf("{\"trading_days_back\":%d}", kStageTradingDaysBack);
+		return OkJson(out.str());
 	}
 
 	if (parts.size() < 3 || parts[0] != "v1" || parts[1] != "markets") {
@@ -560,12 +595,16 @@ HttpResponse HandleRequest(zstfs::Markets* markets, const HttpRequest& request) 
 		std::vector<zstfs::Symbol> symbols;
 		status = market->symbols().list(&symbols);
 		if (!status.ok()) return ErrorResponse(StatusCode(status), status.message());
-		json result;
-		result["symbols"] = json::array();
-		for (size_t i = 0; i < symbols.size(); ++i) {
-			result["symbols"].push_back(SymbolJson(symbols[i]));
+		JsonOut out(symbols.size() * 300 + 16);
+		out.put("{\"symbols\":[");
+		for (size_t i = 0; i < symbols.size(); ++i)
+		{
+			if (i > 0)
+				out.put_char(',');
+			AppendSymbolJson(out, symbols[i]);
 		}
-		return OkJson(result.dump());
+		out.put("]}");
+		return OkJson(out.str());
 	}
 
 	// GET /v1/markets/<market>/symbols/<code>
@@ -574,7 +613,11 @@ HttpResponse HandleRequest(zstfs::Markets* markets, const HttpRequest& request) 
 		zstfs::Symbol symbol = {};
 		status = market->symbols().find(code, &symbol);
 		if (!status.ok()) return ErrorResponse(StatusCode(status), status.message());
-		return OkJson(json{{"symbol", SymbolJson(symbol)}}.dump());
+		JsonOut out(512);
+		out.put("{\"symbol\":");
+		AppendSymbolJson(out, symbol);
+		out.put_char('}');
+		return OkJson(out.str());
 	}
 
 	// POST /v1/markets/<market>/symbols
@@ -647,14 +690,16 @@ HttpResponse HandleRequest(zstfs::Markets* markets, const HttpRequest& request) 
 		if (!status.ok()) return ErrorResponse(StatusCode(status), status.message());
 		PELOG_LOG((PLV_INFO, "symbols upsert: market=%s accepted=%zu changed=%u unchanged=%u batch_changed=%d\n",
 			parts[2].c_str(), items.size(), changed_count, unchanged_count, batch_changed ? 1 : 0));
-		if (single) {
-			return OkJson(json{{"id", first_id}, {"updated", first_changed}}.dump());
+		if (single)
+		{
+			JsonOut out(48);
+			out.printf("{\"id\":%u,\"updated\":%s}", first_id, first_changed ? "true" : "false");
+			return OkJson(out.str());
 		}
-		return OkJson(json{
-			{"accepted", items.size()},
-			{"changed", changed_count},
-			{"unchanged", unchanged_count}
-		}.dump());
+		JsonOut out(96);
+		out.printf("{\"accepted\":%zu,\"changed\":%u,\"unchanged\":%u}",
+			items.size(), changed_count, unchanged_count);
+		return OkJson(out.str());
 	}
 
 	// DELETE /v1/markets/<market>/symbols/<code>
@@ -764,10 +809,16 @@ HttpResponse HandleRequest(zstfs::Markets* markets, const HttpRequest& request) 
 			std::vector<zstfs::Action> actions;
 			status = market->actions().get(symbol_id, begin_str, end_str, &actions);
 			if (!status.ok()) return ErrorResponse(StatusCode(status), status.message());
-			json result;
-			result["actions"] = json::array();
-			for (size_t i = 0; i < actions.size(); ++i) result["actions"].push_back(ActionJson(actions[i]));
-			return OkJson(result.dump());
+			JsonOut out(actions.size() * 160 + 16);
+			out.put("{\"actions\":[");
+			for (size_t i = 0; i < actions.size(); ++i)
+			{
+				if (i > 0)
+					out.put_char(',');
+				AppendActionJson(out, actions[i]);
+			}
+			out.put("]}");
+			return OkJson(out.str());
 		}
 		return LoggedError(405, "method not allowed");
 	}
@@ -832,7 +883,9 @@ HttpResponse HandleRequest(zstfs::Markets* markets, const HttpRequest& request) 
 		if (!status.ok()) return ErrorResponse(StatusCode(status), status.message());
 		PELOG_LOG((PLV_INFO, "bars put: market=%s frequency=%s count=%zu\n",
 			parts[2].c_str(), FrequencyName(frequency).c_str(), bars.size()));
-		return OkJson(json{{"accepted", bars.size()}}.dump());
+		JsonOut out(32);
+		out.printf("{\"accepted\":%zu}", bars.size());
+		return OkJson(out.str());
 	}
 	if (request.method != "GET") return LoggedError(405, "method not allowed");
 
@@ -867,7 +920,11 @@ HttpResponse HandleRequest(zstfs::Markets* markets, const HttpRequest& request) 
 		zstfs::Bar bar = {};
 		status = market->history(frequency).get(symbol_id, time_str, &bar);
 		if (!status.ok()) return ErrorResponse(StatusCode(status), status.message());
-		return OkJson(json{{"bar", BarJson(bar)}}.dump());
+		JsonOut out(256);
+		out.put("{\"bar\":");
+		AppendBarJson(out, bar);
+		out.put_char('}');
+		return OkJson(out.str());
 	}
 
 	// Range query: begin and end are both optional (empty = unbounded)
@@ -880,10 +937,16 @@ HttpResponse HandleRequest(zstfs::Markets* markets, const HttpRequest& request) 
 	std::vector<zstfs::Bar> bars;
 	status = market->history(frequency).get(symbol_id, begin, end, adjust, &bars);
 	if (!status.ok()) return ErrorResponse(StatusCode(status), status.message());
-	json result;
-	result["bars"] = json::array();
-	for (size_t i = 0; i < bars.size(); ++i) result["bars"].push_back(BarJson(bars[i]));
-	return OkJson(result.dump());
+	JsonOut out(bars.size() * 128 + 16);
+	out.put("{\"bars\":[");
+	for (size_t i = 0; i < bars.size(); ++i)
+	{
+		if (i > 0)
+			out.put_char(',');
+		AppendBarJson(out, bars[i]);
+	}
+	out.put("]}");
+	return OkJson(out.str());
 }
 
 std::string Reason(int status) {
@@ -973,7 +1036,11 @@ private:
 	}
 
 	void fail(int code, const std::string& message) {
-		write(json{{"error", message}}.dump(), code, "application/json");
+		JsonOut out(64 + message.size());
+		out.put("{\"error\":");
+		out.put_str(message);
+		out.put_char('}');
+		write(out.str(), code, "application/json");
 	}
 
 	void write(const std::string& body, int code, const std::string& type) {
