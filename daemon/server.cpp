@@ -24,6 +24,7 @@
 #include "asio.hpp"
 #include "json_out.h"
 #include "nlohmann-json/json.hpp"
+#include "../libzstfs/common.h"
 #include <zstfs/pe_log.h>
 
 namespace zstfsd {
@@ -559,10 +560,20 @@ static void AppendBarJson(JsonOut &out, const zstfs::Bar &bar)
 	out.put_char('}');
 }
 
-HttpResponse HandleRequest(zstfs::Markets* markets, const HttpRequest& request) {
+HttpResponse HandleRequest(zstfs::Markets* markets, HttpRequest &request)
+{
+	// json_time times json dump by calling timer.mark() on return
+	struct JsonTime
+	{
+		HttpRequest &req;
+		explicit JsonTime(HttpRequest &r) : req(r) {}
+		~JsonTime() { req.timer.mark("json"); }
+	} json_time(request);
+
 	// GET /v1/health
 	const std::vector<std::string> parts = PathParts(request.target);
 	if (parts.size() == 2 && parts[0] == "v1" && parts[1] == "health" && request.method == "GET") {
+		request.timer.mark("proc");
 		return OkJson(std::string("{\"status\":\"ok\"}"));
 	}
 
@@ -577,6 +588,7 @@ HttpResponse HandleRequest(zstfs::Markets* markets, const HttpRequest& request) 
 		std::snprintf(today, sizeof(today), "%04d%02d%02d",
 			local->tm_year + 1900, local->tm_mon + 1, local->tm_mday);
 		zstfs::Status status = markets->seal_all_before(today, kStageTradingDaysBack);
+		request.timer.mark("proc");
 		if (!status.ok()) return ErrorResponse(StatusCode(status), status.message());
 		JsonOut out(32);
 		out.printf("{\"trading_days_back\":%d}", kStageTradingDaysBack);
@@ -594,6 +606,7 @@ HttpResponse HandleRequest(zstfs::Markets* markets, const HttpRequest& request) 
 	if (parts.size() == 4 && parts[3] == "symbols" && request.method == "GET") {
 		std::vector<zstfs::Symbol> symbols;
 		status = market->symbols().list(&symbols);
+		request.timer.mark("proc");
 		if (!status.ok()) return ErrorResponse(StatusCode(status), status.message());
 		JsonOut out(symbols.size() * 300 + 16);
 		out.put("{\"symbols\":[");
@@ -612,6 +625,7 @@ HttpResponse HandleRequest(zstfs::Markets* markets, const HttpRequest& request) 
 		const std::string& code = parts[4];
 		zstfs::Symbol symbol = {};
 		status = market->symbols().find(code, &symbol);
+		request.timer.mark("proc");
 		if (!status.ok()) return ErrorResponse(StatusCode(status), status.message());
 		JsonOut out(512);
 		out.put("{\"symbol\":");
@@ -687,6 +701,7 @@ HttpResponse HandleRequest(zstfs::Markets* markets, const HttpRequest& request) 
 		}
 		bool batch_changed = false;
 		status = market->symbols().commit_batch(&batch_changed);
+		request.timer.mark("proc");
 		if (!status.ok()) return ErrorResponse(StatusCode(status), status.message());
 		PELOG_LOG((PLV_INFO, "symbols upsert: market=%s accepted=%zu changed=%u unchanged=%u batch_changed=%d\n",
 			parts[2].c_str(), items.size(), changed_count, unchanged_count, batch_changed ? 1 : 0));
@@ -709,6 +724,7 @@ HttpResponse HandleRequest(zstfs::Markets* markets, const HttpRequest& request) 
 		status = market->symbols().find(code, &symbol);
 		if (!status.ok()) return ErrorResponse(StatusCode(status), status.message());
 		status = market->symbols().remove(symbol.id);
+		request.timer.mark("proc");
 		if (!status.ok()) return ErrorResponse(StatusCode(status), status.message());
 		PELOG_LOG((PLV_INFO, "symbol removed: market=%s code=%s id=%u\n",
 			parts[2].c_str(), code.c_str(), symbol.id));
@@ -745,6 +761,7 @@ HttpResponse HandleRequest(zstfs::Markets* markets, const HttpRequest& request) 
 				return ErrorResponse(StatusCode(status), status.message());
 			}
 			status = market->actions().remove(symbol_id, key_it->second);
+			request.timer.mark("proc");
 			if (!status.ok()) return ErrorResponse(StatusCode(status), status.message());
 			return OkJson("{\"removed\":true}");
 		}
@@ -776,6 +793,7 @@ HttpResponse HandleRequest(zstfs::Markets* markets, const HttpRequest& request) 
 				action.symbol_id = resolved_id;
 			}
 			status = market->actions().upsert(action);
+			request.timer.mark("proc");
 			if (!status.ok()) return ErrorResponse(StatusCode(status), status.message());
 			PELOG_LOG((PLV_INFO, "action upsert: market=%s symbol_id=%u type=%s date=%s\n",
 				parts[2].c_str(), action.symbol_id, ActionTypeName(action.type).c_str(),
@@ -808,6 +826,7 @@ HttpResponse HandleRequest(zstfs::Markets* markets, const HttpRequest& request) 
 			}
 			std::vector<zstfs::Action> actions;
 			status = market->actions().get(symbol_id, begin_str, end_str, &actions);
+			request.timer.mark("proc");
 			if (!status.ok()) return ErrorResponse(StatusCode(status), status.message());
 			JsonOut out(actions.size() * 160 + 16);
 			out.put("{\"actions\":[");
@@ -880,6 +899,7 @@ HttpResponse HandleRequest(zstfs::Markets* markets, const HttpRequest& request) 
 			if (bars[i].frequency != frequency) return LoggedError(400, "a batch must use one frequency");
 		}
 		status = market->history(frequency).put(bars);
+		request.timer.mark("proc");
 		if (!status.ok()) return ErrorResponse(StatusCode(status), status.message());
 		PELOG_LOG((PLV_INFO, "bars put: market=%s frequency=%s count=%zu\n",
 			parts[2].c_str(), FrequencyName(frequency).c_str(), bars.size()));
@@ -919,6 +939,7 @@ HttpResponse HandleRequest(zstfs::Markets* markets, const HttpRequest& request) 
 		if (it != query.end()) time_str = it->second;
 		zstfs::Bar bar = {};
 		status = market->history(frequency).get(symbol_id, time_str, &bar);
+		request.timer.mark("proc");
 		if (!status.ok()) return ErrorResponse(StatusCode(status), status.message());
 		JsonOut out(256);
 		out.put("{\"bar\":");
@@ -934,8 +955,10 @@ HttpResponse HandleRequest(zstfs::Markets* markets, const HttpRequest& request) 
 		return LoggedError(400, "adjust is invalid");
 	const std::string begin = query.count("begin") ? query.find("begin")->second : "";
 	const std::string end = query.count("end") ? query.find("end")->second : "";
+
 	std::vector<zstfs::Bar> bars;
 	status = market->history(frequency).get(symbol_id, begin, end, adjust, &bars);
+	request.timer.mark("proc");
 	if (!status.ok()) return ErrorResponse(StatusCode(status), status.message());
 	JsonOut out(bars.size() * 128 + 16);
 	out.put("{\"bars\":[");
@@ -1029,8 +1052,9 @@ private:
 		request.target = request_target_;
 		request.body = request_body_;
 		const std::shared_ptr<Session> self = shared_from_this();
-		request.complete = [self](const std::string& body, int code, const std::string& type) {
-			asio::post(*self->io_, [self, body, code, type]() { self->write(body, code, type); });
+		request.complete = [self](const std::string &body, int code, const std::string &type, const zstfs::PerfTimer &timer)
+		{
+			asio::post(*self->io_, [self, body, code, type, timer]() { self->write(body, code, type, timer); });
 		};
 		worker_->submit(request);
 	}
@@ -1040,10 +1064,11 @@ private:
 		out.put("{\"error\":");
 		out.put_str(message);
 		out.put_char('}');
-		write(out.str(), code, "application/json");
+		write(out.str(), code, "application/json", zstfs::PerfTimer());
 	}
 
-	void write(const std::string& body, int code, const std::string& type) {
+	void write(const std::string &body, int code, const std::string &type, zstfs::PerfTimer timer)
+	{
 		std::ostringstream output;
 		output << "HTTP/1.1 " << code << ' ' << Reason(code) << "\r\n"
 			<< "Content-Type: " << type << "\r\n"
@@ -1051,24 +1076,21 @@ private:
 			<< "Connection: close\r\n\r\n" << body;
 		response_ = output.str();
 		const std::shared_ptr<Session> self = shared_from_this();
+		std::string method = request_method_;
+		std::string target = request_target_;
 		asio::async_write(socket_, asio::buffer(response_),
-			[self, code](const asio::error_code &, std::size_t) {
-				// End time: response fully written to socket.
-				struct timeval end_time;
-				gettimeofday(&end_time, NULL);
-				double elapsed_ms = (end_time.tv_sec - self->start_time_.tv_sec) * 1000.0
-					+ (end_time.tv_usec - self->start_time_.tv_usec) / 1000.0;
+			[self, code, method, target, timer, len=body.size()](const asio::error_code &, std::size_t) mutable
+			{
+				timer.mark("post");
 				if (code >= 200 && code < 300)
 				{
-					PELOG_LOG((PLV_INFO, "RSP %s %s -> %d (%.2f ms)\n",
-						self->request_method_.c_str(), self->request_target_.c_str(),
-						code, elapsed_ms));
+					PELOG_LOG((PLV_INFO, "RSP %s %s -> %d(%u) tm=%.1f (%s)\n",
+						method.c_str(), target.c_str(), code, (unsigned int)len, timer.total_ms(), timer.segments_str().c_str()));
 				}
 				else
 				{
-					PELOG_LOG((PLV_WARNING, "RSP %s %s -> %d (%.2f ms)\n",
-						self->request_method_.c_str(), self->request_target_.c_str(),
-						code, elapsed_ms));
+					PELOG_LOG((PLV_WARNING, "RSP %s %s -> %d(%u) tm=%.1f (%s)\n",
+						method.c_str(), target.c_str(), code, (unsigned int)len, timer.total_ms(), timer.segments_str().c_str()));
 				}
 				asio::error_code ignored;
 				self->socket_.shutdown(asio::ip::tcp::socket::shutdown_both, ignored);
@@ -1157,14 +1179,15 @@ void RequestWorker::run() {
 			requests_.pop();
 		}
 		PELOG_LOG((PLV_INFO, "REQ %s %s\n", request.method.c_str(), request.target.c_str()));
+		request.timer.mark("pre");
 		const HttpResponse response = handle(request);
 		if (request.complete)
-			request.complete(response.body, response.status_code, response.content_type);
+			request.complete(response.body, response.status_code, response.content_type, request.timer);
 	}
 	markets_.reset();
 }
 
-HttpResponse RequestWorker::handle(const HttpRequest &request)
+HttpResponse RequestWorker::handle(HttpRequest &request)
 {
 	if (!markets_ || !markets_->status().ok())
 	{

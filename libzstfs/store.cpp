@@ -434,22 +434,26 @@ Status ActiveStore::range(const std::vector<SymbolId>& symbol_ids,
 	if (!replay_status_.ok()) {
 		return replay_status_;
 	}
-	std::set<SymbolId> requested(symbol_ids.begin(), symbol_ids.end());
 	out->clear();
-	for (std::map<TimeId, ActiveTimeBlock>::const_iterator block = blocks_.begin();
-		 block != blocks_.end(); ++block) {
-		for (std::map<SymbolId, ActiveStockBlock>::const_iterator stock =
-			 block->second.stocks.begin(); stock != block->second.stocks.end(); ++stock) {
-			if (requested.find(stock->first) == requested.end()) {
+	// Per-block stocks are indexed by symbol_id in ActiveStore, so we iterate blocks
+	// and look up each requested symbol directly
+	// Block keys are block-aligned TimeIds; snap begin down to its block start.
+	const TimeId begin_block_day = time_day(begin) - (time_day(begin) % kTimeBlockDayLength);
+	const TimeId begin_block_id = daily_bar_id(begin_block_day);
+	auto block_end = blocks_.upper_bound(end);
+	for (auto block = blocks_.lower_bound(begin_block_id); block != block_end; ++block)
+	{
+		const std::map<SymbolId, ActiveStockBlock> &stocks = block->second.stocks;
+		for (size_t s = 0; s < symbol_ids.size(); ++s)
+		{
+			auto stock = stocks.find(symbol_ids[s]);
+			if (stock == stocks.end())
 				continue;
-			}
-			for (size_t i = 0; i < stock->second.present.size(); ++i) {
-				if (!stock->second.present[i] || stock->second.time_ids[i] < begin ||
-					stock->second.time_ids[i] > end) {
+			for (size_t i = 0; i < stock->second.present.size(); ++i)
+			{
+				if (!stock->second.present[i] || stock->second.time_ids[i] < begin || stock->second.time_ids[i] > end)
 					continue;
-				}
-				ActiveBar value = {stock->first, stock->second.time_ids[i],
-					stock->second.positions[i]};
+				ActiveBar value = {symbol_ids[s], stock->second.time_ids[i], stock->second.positions[i]};
 				out->push_back(value);
 			}
 		}
@@ -791,9 +795,11 @@ static void InsertCompressedCache(CacheStoreType store_type, uint64_t runtime_ma
 static bool GetCompressedCache(CacheStoreType store_type, uint64_t runtime_market_id,
 	Frequency frequency, uint32_t segment_id, uint64_t offset, std::vector<uint8_t>* bytes);
 static void InsertStagingDecodedCache(uint64_t runtime_market_id, Frequency frequency,
-	uint32_t segment_id, uint64_t page_offset, SymbolId symbol_id, const ParsedStagingRecord &record);
+	uint32_t segment_id, uint64_t page_offset, SymbolId symbol_id, TimeId time_block_id,
+	const ParsedStagingRecord &record);
 static bool GetStagingDecodedCache(uint64_t runtime_market_id, Frequency frequency,
-	uint32_t segment_id, uint64_t page_offset, SymbolId symbol_id, ParsedStagingRecord *record);
+	uint32_t segment_id, uint64_t page_offset, SymbolId symbol_id, TimeId time_block_id,
+	ParsedStagingRecord *record);
 
 // =============================================================================
 // Staging Pages and Index
@@ -1070,7 +1076,7 @@ Status StagingStore::ParseStagingPage(const std::vector<uint8_t> &bytes,
 		ParsedStagingRecord rec;
 		bool cached = false;
 		if (use_decoded_cache &&
-			GetStagingDecodedCache(runtime_market_id_, frequency_, segment_id, page_offset, symbol_id, &rec))
+			GetStagingDecodedCache(runtime_market_id_, frequency_, segment_id, page_offset, symbol_id, block_id, &rec))
 		{
 			cached = true;
 		}
@@ -1105,7 +1111,7 @@ Status StagingStore::ParseStagingPage(const std::vector<uint8_t> &bytes,
 			if (use_decoded_cache)
 			{
 				InsertStagingDecodedCache(runtime_market_id_, frequency_, segment_id,
-					page_offset, symbol_id, rec);
+					page_offset, symbol_id, block_id, rec);
 			}
 		}
 		records->push_back(rec);
@@ -1165,7 +1171,6 @@ Status StagingStore::load_page(uint32_t segment_id, uint64_t page_offset, uint32
 	if (!status.ok())
 		return status;
 	uint32_t page_id = 0;
-	// Filter by symbol and use decoded cache.
 	return ParseStagingPage(page_bytes, symbol_filter, !symbol_filter.empty(),
 		segment_id, page_offset, records, &page_id);
 }
@@ -2154,8 +2159,8 @@ struct CachedVaultBlock {
 	std::vector<ActiveBar> bars;
 };
 
-// CachedStagingRecord is one decoded staging record (per symbol).
-// Cache key: (runtime_market_id, frequency, segment_id, page_offset, symbol_id)
+// CachedStagingRecord is one decoded staging record (per symbol per block).
+// Cache key: (runtime_market_id, frequency, segment_id, page_offset, symbol_id, time_block_id)
 struct CachedStagingRecord
 {
 	uint64_t runtime_market_id;
@@ -2163,6 +2168,7 @@ struct CachedStagingRecord
 	uint32_t segment_id;
 	uint64_t page_offset;
 	SymbolId symbol_id;
+	TimeId time_block_id;
 	uint64_t last_use;
 	ParsedStagingRecord record;
 };
@@ -2370,7 +2376,7 @@ static bool GetVaultDecodedCache(uint64_t runtime_market_id,
 
 static void InsertStagingDecodedCache(uint64_t runtime_market_id,
 		Frequency frequency, uint32_t segment_id, uint64_t page_offset, SymbolId symbol_id,
-		const ParsedStagingRecord &record)
+		TimeId time_block_id, const ParsedStagingRecord &record)
 {
 	const size_t bytes = StagingRecordDecodedBytes(record);
 	if (bytes > g_decoded_cache_limit)
@@ -2387,6 +2393,7 @@ static void InsertStagingDecodedCache(uint64_t runtime_market_id,
 	entry.segment_id = segment_id;
 	entry.page_offset = page_offset;
 	entry.symbol_id = symbol_id;
+	entry.time_block_id = time_block_id;
 	entry.last_use = ++g_cache_tick;
 	entry.record = record;
 	g_decoded_cache_size += bytes;
@@ -2395,7 +2402,7 @@ static void InsertStagingDecodedCache(uint64_t runtime_market_id,
 
 static bool GetStagingDecodedCache(uint64_t runtime_market_id, Frequency frequency,
 		uint32_t segment_id, uint64_t page_offset, SymbolId symbol_id,
-		ParsedStagingRecord *record)
+		TimeId time_block_id, ParsedStagingRecord *record)
 {
 	std::lock_guard<std::mutex> lock(g_cache_mutex);
 	for (size_t i = 0; i < g_staging_decoded_cache.size(); ++i)
@@ -2403,7 +2410,7 @@ static bool GetStagingDecodedCache(uint64_t runtime_market_id, Frequency frequen
 		CachedStagingRecord &entry = g_staging_decoded_cache[i];
 		if (entry.runtime_market_id == runtime_market_id && entry.frequency == frequency &&
 			entry.segment_id == segment_id && entry.page_offset == page_offset &&
-			entry.symbol_id == symbol_id)
+			entry.symbol_id == symbol_id && entry.time_block_id == time_block_id)
 		{
 			entry.last_use = ++g_cache_tick;
 			*record = entry.record;

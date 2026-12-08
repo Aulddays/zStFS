@@ -6,6 +6,7 @@
 #include "history.h"
 
 #include "codec.h"
+#include "common.h"
 
 #include "libconfig.h"
 #include "zstfs/market.h"
@@ -321,6 +322,7 @@ Status History::get(const std::vector<SymbolId>& symbol_ids,
 	if (out == NULL) {
 		return Status::Error(ErrorCode::InvalidArgument, "history range output is required");
 	}
+	PerfTimer timer;
 	TimeId begin_time_id = 0;
 	TimeId end_time_id = 0;
 	TimeId ignored_block_id = 0;
@@ -419,6 +421,7 @@ Status History::get(const std::vector<SymbolId>& symbol_ids,
 			return Status::Error(ErrorCode::InvalidArgument, "history range contains an invalid symbol");
 		}
 	}
+	timer.mark("setup");
 	// Layer reads are independent. Retain successful work from every layer and
 	// report corruption only after converting the merged, sorted partial result.
 	std::vector<ActiveBar> vault_bars;
@@ -429,14 +432,17 @@ Status History::get(const std::vector<SymbolId>& symbol_ids,
 	if (!status.ok()) {
 		corrupt = true;
 	}
+	timer.mark("vault");
 	status = staging_->range(symbol_ids, begin_time_id, end_time_id, &staged_bars);
 	if (!status.ok()) {
 		corrupt = true;
 	}
+	timer.mark("staging");
 	status = active_->range(symbol_ids, begin_time_id, end_time_id, &active_bars);
 	if (!status.ok()) {
 		corrupt = true;
 	}
+	timer.mark("active");
 	std::map<std::pair<TimeId, SymbolId>, ActiveBar> merged;
 	for (size_t i = 0; i < vault_bars.size(); ++i) {
 		merged[std::make_pair(vault_bars[i].time_id, vault_bars[i].symbol_id)] = vault_bars[i];
@@ -459,6 +465,7 @@ Status History::get(const std::vector<SymbolId>& symbol_ids,
 		}
 		merged[key] = active_bars[i];
 	}
+	timer.mark("merge");
 	out->clear();
 
 	if (adjust_mode == AdjustMode::Raw)
@@ -476,6 +483,13 @@ Status History::get(const std::vector<SymbolId>& symbol_ids,
 				active_bar.bar.state, active_bar.bar.open,
 				active_bar.bar.high, active_bar.bar.low,
 				active_bar.bar.close, active_bar.bar.volume});
+		}
+		timer.mark("output");
+		if (out->size() > 1 || timer.total_us_so_far() > 1000)
+		{
+			PELOG_LOG((PLV_INFO, "Read bars: count=%zu(v=%zu s=%zu a=%zu) tm=%.1f(%s)\n",
+				out->size(), vault_bars.size(), staged_bars.size(), active_bars.size(),
+				timer.total_us_so_far() / 1000.0, timer.segments_str().c_str()));
 		}
 		return corrupt ? Status::Error(ErrorCode::CorruptData,
 			"one or more history range blocks are corrupt") : Status::Ok();
@@ -497,6 +511,7 @@ Status History::get(const std::vector<SymbolId>& symbol_ids,
 			active_bar.bar.high, active_bar.bar.low,
 			active_bar.bar.close, active_bar.bar.volume});
 	}
+	timer.mark("output");
 	for (std::map<SymbolId, std::vector<Bar> >::iterator it = by_symbol.begin();
 		it != by_symbol.end(); ++it)
 	{
@@ -518,6 +533,13 @@ Status History::get(const std::vector<SymbolId>& symbol_ids,
 				return a.time < b.time;
 			return a.symbol_id < b.symbol_id;
 		});
+	timer.mark("adjust");
+	if (out->size() > 1 || timer.total_us_so_far() > 1000)
+	{
+		PELOG_LOG((PLV_INFO, "Read bars: count=%zu(v=%zu s=%zu a=%zu) tm=%.1f(%s)\n",
+			out->size(), vault_bars.size(), staged_bars.size(), active_bars.size(),
+			timer.total_us_so_far() / 1000.0, timer.segments_str().c_str()));
+	}
 	return corrupt ? Status::Error(ErrorCode::CorruptData,
 		"one or more history range blocks are corrupt") : Status::Ok();
 }

@@ -16,6 +16,7 @@
 #include <thread>
 #include <vector>
 
+#include "../libzstfs/common.h"
 #include "config.h"
 #include "zstfs/market.h"
 
@@ -25,7 +26,8 @@ struct HttpRequest {
 	std::string method;
 	std::string target;
 	std::string body;
-	std::function<void(const std::string&, int, const std::string&)> complete;
+	std::function<void(const std::string &, int, const std::string &, const zstfs::PerfTimer &)> complete;
+	zstfs::PerfTimer timer;  // starts on construction, spans full request lifetime
 };
 
 struct HttpResponse {
@@ -53,7 +55,7 @@ public:
 
 private:
 	void run();
-	HttpResponse handle(const HttpRequest& request);
+	HttpResponse handle(HttpRequest &request);
 
 	DaemonConfig config_;
 	std::unique_ptr<zstfs::Markets> markets_;
