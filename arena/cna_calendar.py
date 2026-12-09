@@ -11,7 +11,7 @@ Coverage: 2004 ~ 2027
 """
 
 import time
-from datetime import datetime, date
+from datetime import datetime, date, timedelta
 
 
 def isopen(val=None):
@@ -22,26 +22,7 @@ def isopen(val=None):
          if None, use current time
     Returns: True if open, False if closed
     """
-    if val is None:
-        val = time.time()
-
-    # normalize input to date
-    if isinstance(val, date):
-        d = val
-    elif isinstance(val, datetime):
-        d = val.date()
-    elif isinstance(val, (int, float)):
-        # treat unix timestamp as +8 timezone, convert to UTC-equivalent date
-        d = datetime.utcfromtimestamp(val + 8 * 3600).date()
-    elif isinstance(val, str):
-        s = val.strip().replace("-", "").replace("/", "")
-        if len(s) == 8 and s.isdigit():
-            d = datetime.strptime(s, "%Y%m%d").date()
-        else:
-            raise ValueError(f"unsupported date format: {val!r}")
-    else:
-        raise ValueError(f"unsupported date format: {val!r}")
-
+    d = _to_date(val)
     # weekend
     if d.weekday() >= 5:
         return False
@@ -49,6 +30,58 @@ def isopen(val=None):
     if d.strftime("%Y%m%d") in HOLIDAYS:
         return False
     return True
+
+
+def next_open(val=None):
+    """
+    Return the next open date strictly after the reference date.
+
+    val: reference date (same formats as isopen); None means current time
+    Returns: date object of the next open date after val
+    """
+    d = _to_date(val)
+    d += timedelta(days=1)
+    while not isopen(d):
+        d += timedelta(days=1)
+    return d
+
+
+def last_open(val=None):
+    """
+    Return the last open date strictly before the reference date.
+
+    val: reference date (same formats as isopen); None means current time
+    Returns: date object of the last open date before val
+    """
+    d = _to_date(val)
+    d -= timedelta(days=1)
+    while not isopen(d):
+        d -= timedelta(days=1)
+    return d
+
+
+def _to_date(val):
+    """
+    Normalize various input types to a date object.
+
+    val: date, datetime, unix timestamp (int/float), or date string
+         if None, use current time (CST +8)
+    """
+    if val is None:
+        val = time.time()
+
+    if isinstance(val, date):
+        return val
+    if isinstance(val, datetime):
+        return val.date()
+    if isinstance(val, (int, float)):
+        # treat unix timestamp as +8 timezone, convert to UTC-equivalent date
+        return datetime.utcfromtimestamp(val + 8 * 3600).date()
+    if isinstance(val, str):
+        s = val.strip().replace("-", "").replace("/", "")
+        if len(s) == 8 and s.isdigit():
+            return datetime.strptime(s, "%Y%m%d").date()
+    raise ValueError(f"unsupported date format: {val!r}")
 
 
 # Holidays that fall on weekdays (causing A-share market closure)
