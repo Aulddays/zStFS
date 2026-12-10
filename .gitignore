@@ -29,10 +29,12 @@ test-driver
 .dirstamp
 test/test_api
 test/test_calendar
-test/*.log
+test/test_active
+test/test_codec
 test/*.trs
-test/test-suite.log
 testrun/
+daemon/zstfsd
+makevault/makevault
 
 .claude/
 CLAUDE.md
@@ -46,3 +48,8 @@ zstorec
 
 /testspace/
 /updater/
+
+st_*.py
+test_*.py
+*.log
+arena/**/test*

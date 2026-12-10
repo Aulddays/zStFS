@@ -34,8 +34,47 @@ Feilds may be missing if the target indicator does not requre it
 """
 
 from collections import deque
+import copy
 import datetime
 import math
+import sys
+
+
+def main(argv):
+    boller = BOLL()
+    data = [
+        {"time": "20261112", "close": 43.44},
+        {"time": "20261113", "close": 42.67},
+        {"time": "20261116", "close": 42.2},
+        {"time": "20261117", "close": 42.31},
+        {"time": "20261118", "close": 42.29},
+        {"time": "20261119", "close": 42.21},
+        {"time": "20261120", "close": 40.71},
+        {"time": "20261123", "close": 42.55},
+        {"time": "20261124", "close": 42.38},
+        {"time": "20261125", "close": 42.95},
+        {"time": "20261126", "close": 44.15},
+        {"time": "20261127", "close": 45.05},
+        {"time": "20261130", "close": 44.92},
+        {"time": "20261201", "close": 44.5},
+        {"time": "20261202", "close": 43.93},
+        {"time": "20261203", "close": 44.46},
+        {"time": "20261204", "close": 45.2},
+        {"time": "20261207", "close": 44.57},
+        {"time": "20261208", "close": 45.46},
+        {"time": "20261209", "close": 44.95},
+    ]
+    for bar in data:
+        print(bar)
+        boller.feed(bar)
+    res = boller.value
+    print("Calculated:", res)
+    groundtruth = { "mid": 43.55, "upper": 46.22, "lower": 40.87 }
+    print("Ground truth:", groundtruth)
+    for k in res.keys():
+        if not math.isclose(res[k], groundtruth[k], abs_tol=0.005):
+            raise Exception(f"ERROR Mismatch {k}: {groundtruth[k]} {res[k]}")
+    print("OK")
 
 
 def aggregate_bars(bars):
@@ -105,6 +144,13 @@ class Indicator:
         """Subclass implements: consume one price, update internal state, return indicator value."""
         raise NotImplementedError
 
+    def fork(self):
+        """
+        Create an independent copy of this indicator with the same internal state.
+        The fork can be fed new data without affecting the original.
+        """
+        return copy.deepcopy(self)
+
     @property
     def value(self):
         """Current indicator value (read-only, does not feed new data). None when not enough data."""
@@ -173,8 +219,8 @@ class BOLL(Indicator):
             raise ValueError("BOLL period must be positive")
         if std_period is None:
             std_period = period
-        if std_period <= 0:
-            raise ValueError("BOLL std_period must be positive")
+        if std_period <= 1:
+            raise ValueError("BOLL std_period must be >= 2")
         self.period = period
         self.std_period = std_period
         self.k = k
@@ -212,7 +258,8 @@ class BOLL(Indicator):
     def _calc(self):
         mid = self._ma_sum / self.period
         mean = self._std_sum / self.std_period
-        variance = self._std_sum_sq / self.std_period - mean * mean
+        # standard deviation (Bessel's correction): divide by N-1
+        variance = (self._std_sum_sq / self.std_period - mean * mean) * self.std_period / (self.std_period - 1)
         if variance < 0:
             variance = 0.0
         std = math.sqrt(variance)
@@ -269,12 +316,14 @@ class ReturnStats:
         self._years = {}        # { '2024': _PeriodStats, ... }
         self._current_year = None
 
-    def feed(self, date_str, value):
+    def feed(self, date_str, value, buy=0, sell=0):
         """
         Feed one daily data point.
 
         date_str: date in 'yyyymmdd' string format
         value:    NAV / price at that date
+        buy:      number of buy trades on this day (default 0)
+        sell:     number of sell trades on this day (default 0)
         """
         date = datetime.date(int(date_str[:4]), int(date_str[4:6]), int(date_str[6:8]))
         year = date_str[:4]
@@ -292,14 +341,14 @@ class ReturnStats:
         daily_ret = (value / self._prev_value) - 1.0
 
         # update full-period stats
-        self._full.update(date, value, daily_ret)
+        self._full.update(date, value, daily_ret, buy, sell)
 
         # update yearly stats — start a new year bucket on year change
         if year not in self._years:
             self._years[year] = self.__class__._PeriodStats()
             self._years[year].start_from_prev(self._prev_date, self._prev_value)
             self._current_year = year
-        self._years[year].update(date, value, daily_ret)
+        self._years[year].update(date, value, daily_ret, buy, sell)
 
         self._prev_value = value
         self._prev_date = date
@@ -342,6 +391,8 @@ class ReturnStats:
             self.n_returns = 0       # number of daily return observations
             self.peak = None         # running peak value
             self.max_dd = 0.0        # max drawdown (0..1)
+            self.buy_count = 0       # total buy trade count
+            self.sell_count = 0      # total sell trade count
 
         def start(self, date, value):
             """Initialize with the first data point — no daily return yet."""
@@ -361,13 +412,15 @@ class ReturnStats:
             self.start_value = prev_value
             self.peak = prev_value
 
-        def update(self, date, value, daily_ret):
-            """Consume one daily return and the new value."""
+        def update(self, date, value, daily_ret, buy=0, sell=0):
+            """Consume one daily return, the new value, and trade counts."""
             self.end_date = date
             self.end_value = value
             self.ret_sum += daily_ret
             self.ret_sq_sum += daily_ret * daily_ret
             self.n_returns += 1
+            self.buy_count += buy
+            self.sell_count += sell
             if value > self.peak:
                 self.peak = value
             dd = 1.0 - value / self.peak
@@ -406,4 +459,10 @@ class ReturnStats:
                 'volatility': annual_vol,
                 'max_drawdown': self.max_dd,
                 'sharpe_ratio': sharpe,
+                'buy': self.buy_count,
+                'sell': self.sell_count,
             }
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
