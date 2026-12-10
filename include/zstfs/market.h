@@ -54,6 +54,10 @@ size_t CompressedCacheBytes();
 // Returns the current decoded cache capacity in bytes.
 size_t DecodedCacheBytes();
 
+// returns a JSON string describing the current state and
+// estimated memory footprint of all unified cache tiers.
+std::string CacheStatsJson();
+
 // CompactVault rebuilds one configured market's immutable Vault from existing
 // Vault and Staging records strictly before cutoff_time. The caller runs
 // it while all writers are stopped because publication replaces store files.

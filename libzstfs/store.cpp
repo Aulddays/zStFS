@@ -22,8 +22,10 @@
 #include <set>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <unordered_map>
 #include <utility>
 
+#include "common.h"
 #include "serialization.h"
 #include "zstfs/market.h"
 #include <zstfs/pe_log.h>
@@ -2119,49 +2121,80 @@ static const uint64_t kVaultSegmentTargetBytes = 256ULL * 1024 * 1024;
 // the public SetCacheSizes() API (declared in zstfs/market.h).
 static const size_t kDefaultCompressedCacheBytes = 128 * 1024 * 1024;
 static const size_t kDefaultDecodedCacheBytes = 32 * 1024 * 1024;
-static size_t g_compressed_cache_limit = kDefaultCompressedCacheBytes;
-static size_t g_decoded_cache_limit = kDefaultDecodedCacheBytes;
 
-void SetCacheSizes(size_t compressed_cache_bytes, size_t decoded_cache_bytes) {
-	g_compressed_cache_limit = compressed_cache_bytes;
-	g_decoded_cache_limit = decoded_cache_bytes;
-}
+// ---- Cache key types ------------------------------------------------------
+//
+// Each cache has its own key struct + hash.  Values are plain types:
+//   compressed  -> std::vector<uint8_t>    (raw blob / page bytes)
+//   vault dec.  -> VaultDecodedValue       (bars + tick for cross-cache LRU)
+//   staging dec.-> StagingDecodedValue     (record + tick)
+// Ticks exist only so the two decoded caches (which share one byte budget)
+// can compare their LRU heads to pick the globally oldest victim.
 
-size_t CompressedCacheBytes() {
-	return g_compressed_cache_limit;
-}
-
-size_t DecodedCacheBytes() {
-	return g_decoded_cache_limit;
-}
-
-// CachedPage is the compressed-cache entry: one raw blob (vault) or one raw
-// page (staging), identified by its store type, market, frequency, segment,
-// and byte offset.
-struct CachedPage {
+struct CompressedCacheKey
+{
 	CacheStoreType store_type;
 	uint64_t runtime_market_id;
 	Frequency frequency;
 	uint32_t segment_id;
 	uint64_t offset;
-	uint64_t last_use;
-	std::vector<uint8_t> bytes;
+
+	bool operator==(const CompressedCacheKey &o) const
+	{
+		return store_type == o.store_type && runtime_market_id == o.runtime_market_id &&
+			frequency == o.frequency && segment_id == o.segment_id && offset == o.offset;
+	}
 };
 
-// CachedVaultBlock is one decoded block out of a vault blob.
-struct CachedVaultBlock {
+struct CompressedCacheKeyHash
+{
+	size_t operator()(const CompressedCacheKey &k) const
+	{
+		size_t h = static_cast<size_t>(k.runtime_market_id);
+		h ^= static_cast<size_t>(k.frequency) * 0x9e3779b97f4a7c15ULL + 0x9e3779b9;
+		h ^= static_cast<size_t>(k.segment_id) * 0xbf58476d1ce4e5b9ULL;
+		h ^= k.offset * 0x94d049bb133111ebULL;
+		h ^= static_cast<size_t>(k.store_type) * 0x517cc1b727220a94ULL;
+		return h;
+	}
+};
+
+struct VaultDecodedCacheKey
+{
 	uint64_t runtime_market_id;
 	Frequency frequency;
 	uint32_t segment_id;
 	uint64_t blob_offset;
 	TimeId time_block_id;
-	uint64_t last_use;
-	std::vector<ActiveBar> bars;
+
+	bool operator==(const VaultDecodedCacheKey &o) const
+	{
+		return runtime_market_id == o.runtime_market_id && frequency == o.frequency &&
+			segment_id == o.segment_id && blob_offset == o.blob_offset &&
+			time_block_id == o.time_block_id;
+	}
 };
 
-// CachedStagingRecord is one decoded staging record (per symbol per block).
-// Cache key: (runtime_market_id, frequency, segment_id, page_offset, symbol_id, time_block_id)
-struct CachedStagingRecord
+struct VaultDecodedCacheKeyHash
+{
+	size_t operator()(const VaultDecodedCacheKey &k) const
+	{
+		size_t h = k.runtime_market_id;
+		h ^= static_cast<size_t>(k.frequency) * 0x9e3779b97f4a7c15ULL + 0x9e3779b9;
+		h ^= static_cast<size_t>(k.segment_id) * 0xbf58476d1ce4e5b9ULL;
+		h ^= k.blob_offset * 0x94d049bb133111ebULL;
+		h ^= static_cast<size_t>(k.time_block_id) * 0x517cc1b727220a94ULL;
+		return h;
+	}
+};
+
+struct VaultDecodedValue
+{
+	std::vector<ActiveBar> bars;
+	uint64_t tick;
+};
+
+struct StagingDecodedCacheKey
 {
 	uint64_t runtime_market_id;
 	Frequency frequency;
@@ -2169,9 +2202,53 @@ struct CachedStagingRecord
 	uint64_t page_offset;
 	SymbolId symbol_id;
 	TimeId time_block_id;
-	uint64_t last_use;
-	ParsedStagingRecord record;
+
+	bool operator==(const StagingDecodedCacheKey &o) const
+	{
+		return runtime_market_id == o.runtime_market_id && frequency == o.frequency &&
+			segment_id == o.segment_id && page_offset == o.page_offset &&
+			symbol_id == o.symbol_id && time_block_id == o.time_block_id;
+	}
 };
+
+struct StagingDecodedCacheKeyHash
+{
+	size_t operator()(const StagingDecodedCacheKey &k) const
+	{
+		size_t h = k.runtime_market_id;
+		h ^= static_cast<size_t>(k.frequency) * 0x9e3779b97f4a7c15ULL + 0x9e3779b9;
+		h ^= static_cast<size_t>(k.segment_id) * 0xbf58476d1ce4e5b9ULL;
+		h ^= k.page_offset * 0x94d049bb133111ebULL;
+		h ^= static_cast<size_t>(k.symbol_id) * 0x517cc1b727220a94ULL;
+		h ^= static_cast<size_t>(k.time_block_id) * 0x2241557733623761ULL;
+		return h;
+	}
+};
+
+struct StagingDecodedValue
+{
+	ParsedStagingRecord record;
+	uint64_t tick;
+};
+
+// ---- Per-cache globals ----------------------------------------------------
+
+static std::mutex g_cache_mutex;
+static size_t g_decoded_cache_limit = kDefaultDecodedCacheBytes;
+static uint64_t g_decoded_tick = 0;
+
+static LruCache<CompressedCacheKey, std::vector<uint8_t>, CompressedCacheKeyHash>
+	g_compressed_cache(kDefaultCompressedCacheBytes);
+
+// The two decoded caches share one byte budget.  Each LruCache is capacity-
+// unaware (set to SIZE_MAX); we do cross-cache eviction manually in
+// EvictOldestDecodedLocked() by comparing front() ticks.
+static LruCache<VaultDecodedCacheKey, VaultDecodedValue, VaultDecodedCacheKeyHash>
+	g_vault_decoded_cache(SIZE_MAX);
+static LruCache<StagingDecodedCacheKey, StagingDecodedValue, StagingDecodedCacheKeyHash>
+	g_staging_decoded_cache(SIZE_MAX);
+
+// ---- Helpers --------------------------------------------------------------
 
 struct VaultPendingBlock {
 	StockTimeBlock block;
@@ -2195,15 +2272,6 @@ struct VaultFrameDirectory {
 	uint32_t frame_offset;
 	uint32_t frame_length;
 };
-
-static std::mutex g_cache_mutex;
-static uint64_t g_cache_tick = 0;
-static size_t g_compressed_cache_size = 0;
-static size_t g_decoded_cache_size = 0;
-static std::vector<CachedPage> g_compressed_cache;
-static std::vector<CachedVaultBlock> g_vault_decoded_cache;
-static std::vector<CachedStagingRecord> g_staging_decoded_cache;
-
 
 static std::string VaultSegmentPath(const std::string& path, uint32_t segment_id) {
 	char name[64];
@@ -2232,39 +2300,23 @@ static size_t StagingRecordDecodedBytes(const ParsedStagingRecord &rec)
 		rec.frame_bytes.size();
 }
 
-// --- Compressed cache (shared: vault blobs + staging pages) ---
+// ---- Compressed cache (vault blobs + staging pages) -----------------------
 
 static void InsertCompressedCache(CacheStoreType store_type,
 						  uint64_t runtime_market_id,
 						  Frequency frequency,
 						  uint32_t segment_id,
 						  uint64_t offset,
-						  const std::vector<uint8_t>& bytes) {
-	if (bytes.size() > g_compressed_cache_limit) {
-		return;
-	}
+						  const std::vector<uint8_t>& bytes)
+{
+	CompressedCacheKey key = {};
+	key.store_type = store_type;
+	key.runtime_market_id = runtime_market_id;
+	key.frequency = frequency;
+	key.segment_id = segment_id;
+	key.offset = offset;
 	std::lock_guard<std::mutex> lock(g_cache_mutex);
-	while (!g_compressed_cache.empty() &&
-		g_compressed_cache_size + bytes.size() > g_compressed_cache_limit) {
-		size_t oldest = 0;
-		for (size_t i = 1; i < g_compressed_cache.size(); ++i) {
-			if (g_compressed_cache[i].last_use < g_compressed_cache[oldest].last_use) {
-				oldest = i;
-			}
-		}
-		g_compressed_cache_size -= g_compressed_cache[oldest].bytes.size();
-		g_compressed_cache.erase(g_compressed_cache.begin() + oldest);
-	}
-	CachedPage entry = {};
-	entry.store_type = store_type;
-	entry.runtime_market_id = runtime_market_id;
-	entry.frequency = frequency;
-	entry.segment_id = segment_id;
-	entry.offset = offset;
-	entry.last_use = ++g_cache_tick;
-	entry.bytes = bytes;
-	g_compressed_cache_size += entry.bytes.size();
-	g_compressed_cache.push_back(entry);
+	g_compressed_cache.put(key, bytes, bytes.size());
 }
 
 static bool GetCompressedCache(CacheStoreType store_type,
@@ -2272,84 +2324,87 @@ static bool GetCompressedCache(CacheStoreType store_type,
 						Frequency frequency,
 						uint32_t segment_id,
 						uint64_t offset,
-						std::vector<uint8_t>* bytes) {
+						std::vector<uint8_t>* bytes)
+{
+	CompressedCacheKey key = {};
+	key.store_type = store_type;
+	key.runtime_market_id = runtime_market_id;
+	key.frequency = frequency;
+	key.segment_id = segment_id;
+	key.offset = offset;
 	std::lock_guard<std::mutex> lock(g_cache_mutex);
-	for (size_t i = 0; i < g_compressed_cache.size(); ++i) {
-		CachedPage& entry = g_compressed_cache[i];
-		if (entry.store_type == store_type && entry.runtime_market_id == runtime_market_id &&
-			entry.frequency == frequency && entry.segment_id == segment_id &&
-			entry.offset == offset) {
-			entry.last_use = ++g_cache_tick;
-			*bytes = entry.bytes;
-			return true;
-		}
-	}
-	return false;
+	std::vector<uint8_t> *v = g_compressed_cache.get(key);
+	if (v == NULL)
+		return false;
+	*bytes = *v;
+	return true;
 }
 
-// --- Eviction helper for decoded cache: finds oldest among both vault and
-// staging decoded entries, then removes it. Both caches draw from the same
-// capacity budget so they share one LRU clock.
-static void EvictOldestDecodedLocked() {
-	uint64_t oldest_tick = UINT64_MAX;
-	bool is_vault = true;
-	size_t oldest_index = 0;
-	for (size_t i = 0; i < g_vault_decoded_cache.size(); ++i) {
-		if (g_vault_decoded_cache[i].last_use < oldest_tick) {
-			oldest_tick = g_vault_decoded_cache[i].last_use;
-			oldest_index = i;
-			is_vault = true;
-		}
-	}
-	for (size_t i = 0; i < g_staging_decoded_cache.size(); ++i) {
-		if (g_staging_decoded_cache[i].last_use < oldest_tick) {
-			oldest_tick = g_staging_decoded_cache[i].last_use;
-			oldest_index = i;
-			is_vault = false;
-		}
-	}
-	if (is_vault && !g_vault_decoded_cache.empty()) {
-		g_decoded_cache_size -= VaultBarsBytes(g_vault_decoded_cache[oldest_index].bars);
-		g_vault_decoded_cache.erase(g_vault_decoded_cache.begin() + oldest_index);
-	} else if (!is_vault && !g_staging_decoded_cache.empty()) {
-		g_decoded_cache_size -= StagingRecordDecodedBytes(g_staging_decoded_cache[oldest_index].record);
-		g_staging_decoded_cache.erase(g_staging_decoded_cache.begin() + oldest_index);
-	}
+// ---- Shared decoded-cache eviction ----------------------------------------
+//
+// Evict the globally least-recently-used entry across both decoded caches.
+// O(1): compare the two front entries by tick and drop the older one.
+static void EvictOldestDecodedLocked()
+{
+	bool vault_empty = g_vault_decoded_cache.empty();
+	bool staging_empty = g_staging_decoded_cache.empty();
+	if (vault_empty && staging_empty)
+		return;
+	bool evict_vault;
+	if (vault_empty)
+		evict_vault = false;
+	else if (staging_empty)
+		evict_vault = true;
+	else
+		evict_vault = g_vault_decoded_cache.front_value().tick <
+			g_staging_decoded_cache.front_value().tick;
+	if (evict_vault)
+		g_vault_decoded_cache.evict_front();
+	else
+		g_staging_decoded_cache.evict_front();
 }
 
-// --- Vault decoded cache ---
+static size_t DecodedCacheUsedBytes()
+{
+	return g_vault_decoded_cache.current_bytes() + g_staging_decoded_cache.current_bytes();
+}
+
+// ---- Vault decoded cache --------------------------------------------------
 
 static void InsertVaultDecodedCache(uint64_t runtime_market_id,
 						  Frequency frequency,
 						  uint32_t segment_id,
 						  uint64_t blob_offset,
 						  TimeId time_block_id,
-						  const std::vector<ActiveBar>& bars) {
+						  const std::vector<ActiveBar>& bars)
+{
 	const size_t bytes = VaultBarsBytes(bars);
-	if (bytes > g_decoded_cache_limit) {
+	VaultDecodedCacheKey key = {};
+	key.runtime_market_id = runtime_market_id;
+	key.frequency = frequency;
+	key.segment_id = segment_id;
+	key.blob_offset = blob_offset;
+	key.time_block_id = time_block_id;
+	std::lock_guard<std::mutex> lock(g_cache_mutex);
+	// Refresh existing entry.
+	VaultDecodedValue *existing = g_vault_decoded_cache.get(key);
+	if (existing != NULL)
+	{
+		existing->tick = ++g_decoded_tick;
 		return;
 	}
-	std::lock_guard<std::mutex> lock(g_cache_mutex);
-	while (!g_vault_decoded_cache.empty() && !g_staging_decoded_cache.empty() &&
-		g_decoded_cache_size + bytes > g_decoded_cache_limit) {
+	// Cross-cache eviction until we fit.
+	while (DecodedCacheUsedBytes() + bytes > g_decoded_cache_limit &&
+		(!g_vault_decoded_cache.empty() || !g_staging_decoded_cache.empty()))
+	{
 		EvictOldestDecodedLocked();
 	}
-	// If one cache is empty but we're still over budget, it means the other
-	// cache alone exceeds the limit. Keep evicting from the non-empty one.
-	while (g_decoded_cache_size + bytes > g_decoded_cache_limit &&
-		(!g_vault_decoded_cache.empty() || !g_staging_decoded_cache.empty())) {
-		EvictOldestDecodedLocked();
-	}
-	CachedVaultBlock entry = {};
-	entry.runtime_market_id = runtime_market_id;
-	entry.frequency = frequency;
-	entry.segment_id = segment_id;
-	entry.blob_offset = blob_offset;
-	entry.time_block_id = time_block_id;
-	entry.last_use = ++g_cache_tick;
-	entry.bars = bars;
-	g_decoded_cache_size += bytes;
-	g_vault_decoded_cache.push_back(entry);
+	if (DecodedCacheUsedBytes() + bytes > g_decoded_cache_limit)
+		return;
+	VaultDecodedValue val = {};
+	val.bars = bars;
+	val.tick = ++g_decoded_tick;
+	g_vault_decoded_cache.put(key, val, bytes);
 }
 
 static bool GetVaultDecodedCache(uint64_t runtime_market_id,
@@ -2357,67 +2412,157 @@ static bool GetVaultDecodedCache(uint64_t runtime_market_id,
 						 uint32_t segment_id,
 						 uint64_t blob_offset,
 						 TimeId time_block_id,
-						 std::vector<ActiveBar>* bars) {
+						 std::vector<ActiveBar>* bars)
+{
+	VaultDecodedCacheKey key = {};
+	key.runtime_market_id = runtime_market_id;
+	key.frequency = frequency;
+	key.segment_id = segment_id;
+	key.blob_offset = blob_offset;
+	key.time_block_id = time_block_id;
 	std::lock_guard<std::mutex> lock(g_cache_mutex);
-	for (size_t i = 0; i < g_vault_decoded_cache.size(); ++i) {
-		CachedVaultBlock& entry = g_vault_decoded_cache[i];
-		if (entry.runtime_market_id == runtime_market_id && entry.frequency == frequency &&
-			entry.segment_id == segment_id && entry.blob_offset == blob_offset &&
-			entry.time_block_id == time_block_id) {
-			entry.last_use = ++g_cache_tick;
-			*bars = entry.bars;
-			return true;
-		}
-	}
-	return false;
+	VaultDecodedValue *v = g_vault_decoded_cache.get(key);
+	if (v == NULL)
+		return false;
+	v->tick = ++g_decoded_tick;
+	*bars = v->bars;
+	return true;
 }
 
-// --- Staging decoded cache ---
+// ---- Staging decoded cache ------------------------------------------------
 
 static void InsertStagingDecodedCache(uint64_t runtime_market_id,
 		Frequency frequency, uint32_t segment_id, uint64_t page_offset, SymbolId symbol_id,
 		TimeId time_block_id, const ParsedStagingRecord &record)
 {
 	const size_t bytes = StagingRecordDecodedBytes(record);
-	if (bytes > g_decoded_cache_limit)
-		return;
+	StagingDecodedCacheKey key = {};
+	key.runtime_market_id = runtime_market_id;
+	key.frequency = frequency;
+	key.segment_id = segment_id;
+	key.page_offset = page_offset;
+	key.symbol_id = symbol_id;
+	key.time_block_id = time_block_id;
 	std::lock_guard<std::mutex> lock(g_cache_mutex);
-	while (g_decoded_cache_size + bytes > g_decoded_cache_limit &&
+	StagingDecodedValue *existing = g_staging_decoded_cache.get(key);
+	if (existing != NULL)
+	{
+		existing->tick = ++g_decoded_tick;
+		return;
+	}
+	while (DecodedCacheUsedBytes() + bytes > g_decoded_cache_limit &&
 		(!g_vault_decoded_cache.empty() || !g_staging_decoded_cache.empty()))
 	{
 		EvictOldestDecodedLocked();
 	}
-	CachedStagingRecord entry = {};
-	entry.runtime_market_id = runtime_market_id;
-	entry.frequency = frequency;
-	entry.segment_id = segment_id;
-	entry.page_offset = page_offset;
-	entry.symbol_id = symbol_id;
-	entry.time_block_id = time_block_id;
-	entry.last_use = ++g_cache_tick;
-	entry.record = record;
-	g_decoded_cache_size += bytes;
-	g_staging_decoded_cache.push_back(entry);
+	if (DecodedCacheUsedBytes() + bytes > g_decoded_cache_limit)
+		return;
+	StagingDecodedValue val = {};
+	val.record = record;
+	val.tick = ++g_decoded_tick;
+	g_staging_decoded_cache.put(key, val, bytes);
 }
 
 static bool GetStagingDecodedCache(uint64_t runtime_market_id, Frequency frequency,
 		uint32_t segment_id, uint64_t page_offset, SymbolId symbol_id,
 		TimeId time_block_id, ParsedStagingRecord *record)
 {
+	StagingDecodedCacheKey key = {};
+	key.runtime_market_id = runtime_market_id;
+	key.frequency = frequency;
+	key.segment_id = segment_id;
+	key.page_offset = page_offset;
+	key.symbol_id = symbol_id;
+	key.time_block_id = time_block_id;
 	std::lock_guard<std::mutex> lock(g_cache_mutex);
-	for (size_t i = 0; i < g_staging_decoded_cache.size(); ++i)
+	StagingDecodedValue *v = g_staging_decoded_cache.get(key);
+	if (v == NULL)
+		return false;
+	v->tick = ++g_decoded_tick;
+	*record = v->record;
+	return true;
+}
+
+// ---- Public cache size API ------------------------------------------------
+
+void SetCacheSizes(size_t compressed_cache_bytes, size_t decoded_cache_bytes)
+{
+	std::lock_guard<std::mutex> lock(g_cache_mutex);
+	g_compressed_cache.set_capacity(compressed_cache_bytes);
+	g_decoded_cache_limit = decoded_cache_bytes;
+	// Shrink decoded caches to the new shared budget if needed.
+	while (DecodedCacheUsedBytes() > decoded_cache_bytes &&
+		(!g_vault_decoded_cache.empty() || !g_staging_decoded_cache.empty()))
 	{
-		CachedStagingRecord &entry = g_staging_decoded_cache[i];
-		if (entry.runtime_market_id == runtime_market_id && entry.frequency == frequency &&
-			entry.segment_id == segment_id && entry.page_offset == page_offset &&
-			entry.symbol_id == symbol_id && entry.time_block_id == time_block_id)
-		{
-			entry.last_use = ++g_cache_tick;
-			*record = entry.record;
-			return true;
-		}
+		EvictOldestDecodedLocked();
 	}
-	return false;
+}
+
+size_t CompressedCacheBytes()
+{
+	return g_compressed_cache.capacity();
+}
+
+size_t DecodedCacheBytes()
+{
+	return g_decoded_cache_limit;
+}
+
+// ---- Cache memory stats
+// Estimate the actual memory footprint of all cache tiers.
+
+static size_t CompressedValueBytes(const std::vector<uint8_t> &v)
+{
+	return v.capacity() * sizeof(uint8_t);
+}
+static size_t VaultDecodedValueBytes(const VaultDecodedValue &v)
+{
+	return v.bars.capacity() * sizeof(ActiveBar);
+}
+static size_t StagingDecodedValueBytes(const StagingDecodedValue &v)
+{
+	return v.record.bars.capacity() * sizeof(ActiveBar) +
+		v.record.block.positions.capacity() * sizeof(BlockBar) +
+		v.record.frame_bytes.capacity();
+}
+std::string CacheStatsJson()
+{
+	std::lock_guard<std::mutex> lock(g_cache_mutex);
+
+	size_t compressed_bytes = g_compressed_cache.total_bytes_estimate(CompressedValueBytes);
+	size_t vault_bytes = g_vault_decoded_cache.total_bytes_estimate(VaultDecodedValueBytes);
+	size_t staging_bytes = g_staging_decoded_cache.total_bytes_estimate(StagingDecodedValueBytes);
+	size_t total = compressed_bytes + vault_bytes + staging_bytes;
+
+	size_t compressed_size = g_compressed_cache.size();
+	size_t compressed_slots = g_compressed_cache.slot_count();
+	size_t compressed_cap = g_compressed_cache.capacity();
+	size_t compressed_used = g_compressed_cache.current_bytes();
+
+	size_t vault_size = g_vault_decoded_cache.size();
+	size_t vault_slots = g_vault_decoded_cache.slot_count();
+	size_t vault_used = g_vault_decoded_cache.current_bytes();
+
+	size_t staging_size = g_staging_decoded_cache.size();
+	size_t staging_slots = g_staging_decoded_cache.slot_count();
+	size_t staging_used = g_staging_decoded_cache.current_bytes();
+
+	size_t decoded_cap = g_decoded_cache_limit;
+	size_t decoded_used = vault_used + staging_used;
+
+	char buf[1024];
+	std::snprintf(buf, sizeof(buf),
+		"{\"total_bytes\":%zu,"
+		"\"compressed\":{\"entries\":%zu,\"slots\":%zu,\"capacity_bytes\":%zu,\"used_bytes\":%zu,\"total_bytes\":%zu},"
+		"\"vault_decoded\":{\"entries\":%zu,\"slots\":%zu,\"used_bytes\":%zu,\"total_bytes\":%zu},"
+		"\"staging_decoded\":{\"entries\":%zu,\"slots\":%zu,\"used_bytes\":%zu,\"total_bytes\":%zu},"
+		"\"decoded_total\":{\"capacity_bytes\":%zu,\"used_bytes\":%zu}}",
+		total,
+		compressed_size, compressed_slots, compressed_cap, compressed_used, compressed_bytes,
+		vault_size, vault_slots, vault_used, vault_bytes,
+		staging_size, staging_slots, staging_used, staging_bytes,
+		decoded_cap, decoded_used);
+	return std::string(buf);
 }
 
 // Build a pending vault block from StockTimeBlock.

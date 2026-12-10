@@ -574,7 +574,13 @@ HttpResponse HandleRequest(zstfs::Markets* markets, HttpRequest &request)
 	const std::vector<std::string> parts = PathParts(request.target);
 	if (parts.size() == 2 && parts[0] == "v1" && parts[1] == "health" && request.method == "GET") {
 		request.timer.mark("proc");
-		return OkJson(std::string("{\"status\":\"ok\"}"));
+		std::string cache_stats = zstfs::CacheStatsJson();
+		std::string body;
+		body.reserve(64 + cache_stats.size());
+		body += "{\"status\":\"ok\",\"cache\":";
+		body += cache_stats;
+		body += "}";
+		return OkJson(body);
 	}
 
 	// /v1/stage
