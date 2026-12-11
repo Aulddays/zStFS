@@ -9,11 +9,13 @@
 #include "server.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <map>
+#include <malloc.h>
 #include <sstream>
 #include <stdexcept>
 #include <utility>
@@ -31,6 +33,14 @@ namespace zstfsd {
 namespace {
 
 using nlohmann::json;
+
+// Total requests processed since start.
+static std::atomic<uint64_t> g_request_count{0};
+
+// Idle mem-trim parameters. Trigger mem-trim every kTrimRequestThreshold
+// request and when no new request came for kTrimIntervalSeconds.
+static const int kTrimIntervalSeconds = 5;
+static const uint64_t kTrimRequestThreshold = 5000;
 
 HttpResponse OkJson(const std::string& body) {
 	HttpResponse response = {200, "application/json", body};
@@ -572,15 +582,18 @@ HttpResponse HandleRequest(zstfs::Markets* markets, HttpRequest &request)
 
 	// GET /v1/health
 	const std::vector<std::string> parts = PathParts(request.target);
-	if (parts.size() == 2 && parts[0] == "v1" && parts[1] == "health" && request.method == "GET") {
+	if (parts.size() == 2 && parts[0] == "v1" && parts[1] == "health" && request.method == "GET")
+	{
 		request.timer.mark("proc");
 		std::string cache_stats = zstfs::CacheStatsJson();
-		std::string body;
-		body.reserve(64 + cache_stats.size());
-		body += "{\"status\":\"ok\",\"cache\":";
-		body += cache_stats;
-		body += "}";
-		return OkJson(body);
+		uint64_t reqs = g_request_count.load(std::memory_order_relaxed);
+		JsonOut out(128 + cache_stats.size());
+		out.put("{\"status\":\"ok\",\"requests\":");
+		out.printf("%llu", (unsigned long long)reqs);
+		out.put(",\"cache\":");
+		out.put(cache_stats);
+		out.put_char('}');
+		return OkJson(out.str());
 	}
 
 	// /v1/stage
@@ -1052,7 +1065,9 @@ private:
 		submit();
 	}
 
-	void submit() {
+	void submit()
+	{
+		g_request_count.fetch_add(1, std::memory_order_relaxed);
 		HttpRequest request;
 		request.method = request_method_;
 		request.target = request_target_;
@@ -1224,6 +1239,7 @@ public:
 		PELOG_LOG((PLV_INFO, "zstfsd listening on %s:%d\n",
 			config_.listen_addr.c_str(), (int)config_.listen_port));
 		accept();
+		start_trim_timer();
 		signals_ = std::unique_ptr<asio::signal_set>(new asio::signal_set(io_, SIGINT, SIGTERM));
 		signals_->async_wait([this](const asio::error_code&, int) { stop(); });
 		io_.run();
@@ -1248,10 +1264,36 @@ private:
 		});
 	}
 
+	// Idle-trim timer: every kTrimIntervalSeconds, check if the server is
+	// idle and enough requests have accumulated, then call malloc_trim.
+	void start_trim_timer()
+	{
+		trim_timer_.expires_after(std::chrono::seconds(kTrimIntervalSeconds));
+		trim_timer_.async_wait([this](const asio::error_code &ec)
+		{
+			if (ec || stopped_)
+				return;
+			uint64_t current = g_request_count.load(std::memory_order_relaxed);
+			// Idle = no new requests in the last interval
+			if (current == last_seen_requests_ &&
+				current - requests_at_last_trim_ >= kTrimRequestThreshold)
+			{
+				malloc_trim(128 * 1024);
+				requests_at_last_trim_ = current;
+				PELOG_LOG((PLV_INFO, "Mem trimmed\n"));
+			}
+			last_seen_requests_ = current;
+			start_trim_timer();
+		});
+	}
+
 	DaemonConfig config_;
 	asio::io_context io_;
 	std::unique_ptr<asio::ip::tcp::acceptor> acceptor_;
 	std::unique_ptr<asio::signal_set> signals_;
+	asio::steady_timer trim_timer_{io_};
+	uint64_t last_seen_requests_{0};
+	uint64_t requests_at_last_trim_{0};
 	RequestWorker worker_;
 	bool stopped_;
 };
