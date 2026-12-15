@@ -283,6 +283,107 @@ class BOLL(Indicator):
 
 
 # ---------------------------------------------------------------------------
+#  LRL - Linear Regression Line (rolling)
+
+class LRL(Indicator):
+	"""
+	Rolling Linear Regression Line.
+
+	For each bar, fits a line y = slope * x + intercept over the most recent
+	`period` prices
+	    value = slope * (period - 1) + intercept
+
+	In addition, `extrapolate(days)` returns the fitted value advanced by
+	`days` bars beyond the current one, using the latest slope/intercept.
+
+	period:       window length
+	price_field:  price field to use, default 'close'
+
+	Returns dict: {'value': ..., 'slope': ..., 'intercept': ...}
+	"""
+
+	def __init__(self, period, price_field='close'):
+		super().__init__(price_field)
+		if period <= 1:
+			raise ValueError("LRL period must be >= 2")
+		self.period = period
+		self._window = deque(maxlen=period)
+		# running sums for O(1) update of slope/intercept
+		self._sum_y = 0.0
+		self._sum_xy = 0.0
+		# precomputed x constants: x_i = i for i in 0..period-1
+		self._sum_x = (period - 1) * period / 2.0
+		self._sum_x2_const = 0.0
+		for i in range(period):
+			self._sum_x2_const += i * i
+
+	def _update(self, price):
+		pre_len = len(self._window)
+		was_full = (pre_len == self.period)
+
+		if was_full:
+			# Drop oldest (at x=0), shift remaining bars left by one position.
+			# After shift, every y_i's x decreases by 1, so sum_xy decreases by sum_y.
+			oldest = self._window[0]
+			self._window.popleft()
+			self._sum_y -= oldest
+			self._sum_xy -= self._sum_y
+			# sum_x2 is constant over a full window (same set of x indices 0..period-1)
+
+		# New bar goes at x = pre_len (filling) or x = period-1 (full, after drop + shift).
+		x_pos = pre_len if not was_full else self.period - 1
+		self._window.append(price)
+		self._sum_y += price
+		self._sum_xy += price * x_pos
+
+		if len(self._window) == self.period:
+			return self._calc()
+		return None
+
+	def _calc(self):
+		n = self.period
+		sum_x2 = self._sum_x2_const  # constant when window is full
+		# slope = (n*sum_xy - sum_x*sum_y) / (n*sum_x2 - sum_x^2)
+		denom = n * sum_x2 - self._sum_x * self._sum_x
+		if denom == 0:
+			slope = 0.0
+			intercept = self._sum_y / n
+		else:
+			slope = (n * self._sum_xy - self._sum_x * self._sum_y) / denom
+			intercept = (self._sum_y - slope * self._sum_x) / n
+		# value at the rightmost bar (x = period - 1)
+		value = slope * (n - 1) + intercept
+		return {
+			'value': value,
+			'slope': slope,
+			'intercept': intercept,
+		}
+
+	@property
+	def value(self):
+		"""Current LRL value dict, or None if window not full."""
+		if len(self._window) == self.period:
+			return self._calc()
+		return None
+
+	def extrapolate(self, days):
+		"""
+		Extrapolate the regression line `days` bars beyond the current bar.
+		days=0 gives the current value; days=1 gives the next-bar extrapolation, etc.
+		Returns None if the window is not yet full.
+		"""
+		if len(self._window) != self.period:
+			return None
+		calc = self._calc()
+		return calc['value'] + calc['slope'] * days
+
+	def reset(self):
+		self._window.clear()
+		self._sum_y = 0.0
+		self._sum_xy = 0.0
+
+
+# ---------------------------------------------------------------------------
 #  ReturnStats - portfolio / series performance metrics
 
 class ReturnStats:
