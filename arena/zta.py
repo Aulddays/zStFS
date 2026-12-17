@@ -286,101 +286,101 @@ class BOLL(Indicator):
 #  LRL - Linear Regression Line (rolling)
 
 class LRL(Indicator):
-	"""
-	Rolling Linear Regression Line.
+    """
+    Rolling Linear Regression Line.
 
-	For each bar, fits a line y = slope * x + intercept over the most recent
-	`period` prices
-	    value = slope * (period - 1) + intercept
+    For each bar, fits a line y = slope * x + intercept over the most recent
+    `period` prices
+        value = slope * (period - 1) + intercept
 
-	In addition, `extrapolate(days)` returns the fitted value advanced by
-	`days` bars beyond the current one, using the latest slope/intercept.
+    In addition, `extrapolate(days)` returns the fitted value advanced by
+    `days` bars beyond the current one, using the latest slope/intercept.
 
-	period:       window length
-	price_field:  price field to use, default 'close'
+    period:       window length
+    price_field:  price field to use, default 'close'
 
-	Returns dict: {'value': ..., 'slope': ..., 'intercept': ...}
-	"""
+    Returns dict: {'value': ..., 'slope': ..., 'intercept': ...}
+    """
 
-	def __init__(self, period, price_field='close'):
-		super().__init__(price_field)
-		if period <= 1:
-			raise ValueError("LRL period must be >= 2")
-		self.period = period
-		self._window = deque(maxlen=period)
-		# running sums for O(1) update of slope/intercept
-		self._sum_y = 0.0
-		self._sum_xy = 0.0
-		# precomputed x constants: x_i = i for i in 0..period-1
-		self._sum_x = (period - 1) * period / 2.0
-		self._sum_x2_const = 0.0
-		for i in range(period):
-			self._sum_x2_const += i * i
+    def __init__(self, period, price_field='close'):
+        super().__init__(price_field)
+        if period <= 1:
+            raise ValueError("LRL period must be >= 2")
+        self.period = period
+        self._window = deque(maxlen=period)
+        # running sums for O(1) update of slope/intercept
+        self._sum_y = 0.0
+        self._sum_xy = 0.0
+        # precomputed x constants: x_i = i for i in 0..period-1
+        self._sum_x = (period - 1) * period / 2.0
+        self._sum_x2_const = 0.0
+        for i in range(period):
+            self._sum_x2_const += i * i
 
-	def _update(self, price):
-		pre_len = len(self._window)
-		was_full = (pre_len == self.period)
+    def _update(self, price):
+        pre_len = len(self._window)
+        was_full = (pre_len == self.period)
 
-		if was_full:
-			# Drop oldest (at x=0), shift remaining bars left by one position.
-			# After shift, every y_i's x decreases by 1, so sum_xy decreases by sum_y.
-			oldest = self._window[0]
-			self._window.popleft()
-			self._sum_y -= oldest
-			self._sum_xy -= self._sum_y
-			# sum_x2 is constant over a full window (same set of x indices 0..period-1)
+        if was_full:
+            # Drop oldest (at x=0), shift remaining bars left by one position.
+            # After shift, every y_i's x decreases by 1, so sum_xy decreases by sum_y.
+            oldest = self._window[0]
+            self._window.popleft()
+            self._sum_y -= oldest
+            self._sum_xy -= self._sum_y
+            # sum_x2 is constant over a full window (same set of x indices 0..period-1)
 
-		# New bar goes at x = pre_len (filling) or x = period-1 (full, after drop + shift).
-		x_pos = pre_len if not was_full else self.period - 1
-		self._window.append(price)
-		self._sum_y += price
-		self._sum_xy += price * x_pos
+        # New bar goes at x = pre_len (filling) or x = period-1 (full, after drop + shift).
+        x_pos = pre_len if not was_full else self.period - 1
+        self._window.append(price)
+        self._sum_y += price
+        self._sum_xy += price * x_pos
 
-		if len(self._window) == self.period:
-			return self._calc()
-		return None
+        if len(self._window) == self.period:
+            return self._calc()
+        return None
 
-	def _calc(self):
-		n = self.period
-		sum_x2 = self._sum_x2_const  # constant when window is full
-		# slope = (n*sum_xy - sum_x*sum_y) / (n*sum_x2 - sum_x^2)
-		denom = n * sum_x2 - self._sum_x * self._sum_x
-		if denom == 0:
-			slope = 0.0
-			intercept = self._sum_y / n
-		else:
-			slope = (n * self._sum_xy - self._sum_x * self._sum_y) / denom
-			intercept = (self._sum_y - slope * self._sum_x) / n
-		# value at the rightmost bar (x = period - 1)
-		value = slope * (n - 1) + intercept
-		return {
-			'value': value,
-			'slope': slope,
-			'intercept': intercept,
-		}
+    def _calc(self):
+        n = self.period
+        sum_x2 = self._sum_x2_const  # constant when window is full
+        # slope = (n*sum_xy - sum_x*sum_y) / (n*sum_x2 - sum_x^2)
+        denom = n * sum_x2 - self._sum_x * self._sum_x
+        if denom == 0:
+            slope = 0.0
+            intercept = self._sum_y / n
+        else:
+            slope = (n * self._sum_xy - self._sum_x * self._sum_y) / denom
+            intercept = (self._sum_y - slope * self._sum_x) / n
+        # value at the rightmost bar (x = period - 1)
+        value = slope * (n - 1) + intercept
+        return {
+            'value': value,
+            'slope': slope,
+            'intercept': intercept,
+        }
 
-	@property
-	def value(self):
-		"""Current LRL value dict, or None if window not full."""
-		if len(self._window) == self.period:
-			return self._calc()
-		return None
+    @property
+    def value(self):
+        """Current LRL value dict, or None if window not full."""
+        if len(self._window) == self.period:
+            return self._calc()
+        return None
 
-	def extrapolate(self, days):
-		"""
-		Extrapolate the regression line `days` bars beyond the current bar.
-		days=0 gives the current value; days=1 gives the next-bar extrapolation, etc.
-		Returns None if the window is not yet full.
-		"""
-		if len(self._window) != self.period:
-			return None
-		calc = self._calc()
-		return calc['value'] + calc['slope'] * days
+    def extrapolate(self, days):
+        """
+        Extrapolate the regression line `days` bars beyond the current bar.
+        days=0 gives the current value; days=1 gives the next-bar extrapolation, etc.
+        Returns None if the window is not yet full.
+        """
+        if len(self._window) != self.period:
+            return None
+        calc = self._calc()
+        return calc['value'] + calc['slope'] * days
 
-	def reset(self):
-		self._window.clear()
-		self._sum_y = 0.0
-		self._sum_xy = 0.0
+    def reset(self):
+        self._window.clear()
+        self._sum_y = 0.0
+        self._sum_xy = 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -563,6 +563,264 @@ class ReturnStats:
                 'buy': self.buy_count,
                 'sell': self.sell_count,
             }
+
+
+# ---------------------------------------------------------------------------
+#  StEvaluator - strategy evaluator with multi-code holdings & fees
+
+class StEvaluator:
+    """
+    Strategy performance evaluator.
+
+    Tracks cash, per-code holdings, trades with fees, and computes:
+    - overall portfolio return metrics (via ReturnStats), overall + per-year
+    - per-code P&L, cumulative + per-year (each code has its own ReturnStats)
+
+    Interface:
+        ev = StEvaluator(init_cash=1000000, buy_fee=0.0003, sell_fee=0.0013)
+        ev.buy(price=10.0, quantity=1000, code='600000')
+        ev.sell(price=11.0, quantity=500, code='600000')
+        ev.feed('20240601', {'600000': 10.5})
+        result = ev.result()
+
+    result() structure extends ReturnStats.result():
+    - top-level keys are 'all' plus one per calendar year, exactly like
+      ReturnStats.result(); each entry is the portfolio ReturnStats metrics
+      plus a 'codes' dict
+    """
+
+    # Constant added to a code's cumulative P&L before feeding ReturnStats,
+    # keeping the NAV-like series positive and avoiding division by zero.
+    CODE_NAV_BASE = 10000.0
+
+    def __init__(self, init_cash, buy_fee=0.0, sell_fee=0.0, risk_free=0.0, annual_days=252):
+        self.init_cash = init_cash
+        self.cash = init_cash
+        self.buy_fee_rate = buy_fee
+        self.sell_fee_rate = sell_fee
+        self.holdings = {}			# {code: quantity}
+        self.buy_cost = {}			# {code: cumulative buy cost incl fees}
+        self.sell_proceeds = {}		# {code: cumulative sell proceeds net of fees}
+        self._pending_buys = 0		# portfolio-level buy trades since last feed
+        self._pending_sells = 0		# portfolio-level sell trades since last feed
+        self._code_pending = {}		# {code: [buy_count, sell_count]} since last feed
+        self._latest_prices = {}	# last known prices per code (from feed)
+        self._risk_free = risk_free
+        self._annual_days = annual_days
+        self._rs = ReturnStats(risk_free=risk_free, annual_days=annual_days)
+        self._code_rs = {}			# {code: dedicated ReturnStats}
+
+    def _tracked_codes(self):
+        """Codes that have a position or any buy/sell history."""
+        return set(self.holdings) | set(self.buy_cost) | set(self.sell_proceeds)
+
+    # Tolerance for floating-point quantity/cash comparisons.
+    _EPS = 1e-12
+
+    def buy(self, price, quantity, code=''):
+        """
+        Buy `quantity` shares of `code` at `price`.
+        price does NOT include fees — buy fee is added to the cost.
+        """
+        if quantity <= 0:
+            raise ValueError(f"StEvaluator.buy: quantity must be positive, got {quantity}")
+        cost = price * quantity
+        fee = cost * self.buy_fee_rate
+        total_cost = cost + fee
+        if total_cost > self.cash and not math.isclose(total_cost, self.cash, rel_tol=self._EPS, abs_tol=self._EPS):
+            raise ValueError(
+                f"StEvaluator.buy: insufficient cash, need {total_cost:.6f} "
+                f"but available {self.cash:.6f} for code '{code}'"
+            )
+        self.cash -= total_cost
+        self.holdings[code] = self.holdings.get(code, 0.0) + quantity
+        self.buy_cost[code] = self.buy_cost.get(code, 0.0) + total_cost
+        self._pending_buys += 1
+        pending = self._code_pending.setdefault(code, [0, 0])
+        pending[0] += 1
+
+    def sell(self, price, quantity, code=''):
+        """
+        Sell `quantity` shares of `code` at `price`.
+        price does NOT include fees — sell fee is deducted from proceeds.
+        """
+        if quantity <= 0:
+            raise ValueError(f"StEvaluator.sell: quantity must be positive, got {quantity}")
+        held = self.holdings.get(code, 0.0)
+        if quantity > held and not math.isclose(quantity, held, rel_tol=self._EPS, abs_tol=self._EPS):
+            raise ValueError(
+                f"StEvaluator.sell: insufficient position for code '{code}', "
+                f"try sell {quantity} but held {held}"
+            )
+        proceeds = price * quantity
+        fee = proceeds * self.sell_fee_rate
+        net_proceeds = proceeds - fee
+        self.cash += net_proceeds
+        remaining = held - quantity
+        if remaining <= 0.0 or math.isclose(remaining, 0.0, rel_tol=self._EPS, abs_tol=self._EPS):
+            del self.holdings[code]
+        else:
+            self.holdings[code] = remaining
+        self.sell_proceeds[code] = self.sell_proceeds.get(code, 0.0) + net_proceeds
+        self._pending_sells += 1
+        pending = self._code_pending.setdefault(code, [0, 0])
+        pending[1] += 1
+
+    def getcash(self):
+        """Return current cash balance."""
+        return self.cash
+
+    def getpos(self, code=None):
+        """
+        Return stock holdings.
+
+        code None: a copy of {code: quantity} for all currently held codes.
+        code given: the held quantity of that code (0 if not held).
+        """
+        if code is not None:
+            return self.holdings.get(code, 0)
+        return dict(self.holdings)
+
+    def feed(self, date_str, value):
+        """
+        Feed one daily data point — mark holdings to market and update portfolio stats.
+
+        date_str: date in 'yyyymmdd' string format
+        value:    single price (for single/default code '') or {code: price} dict.
+                  Must cover all currently held codes.
+        """
+        if isinstance(value, dict):
+            prices = value
+        else:
+            prices = {'': value}
+
+        # verify all currently held codes have a price
+        for code in self.holdings:
+            if code not in prices:
+                raise ValueError(f"StEvaluator.feed: missing price for held code '{code}'")
+
+        self._latest_prices = dict(prices)
+
+        # ---- portfolio level: total NAV = cash + holdings market value ----
+        total_value = self.cash
+        for code, qty in self.holdings.items():
+            total_value += qty * prices[code]
+        self._rs.feed(date_str, total_value, self._pending_buys, self._pending_sells)
+        self._pending_buys = 0
+        self._pending_sells = 0
+
+        # ---- per-code level: feed BASE + cumulative P&L to its own ReturnStats ----
+        # Every tracked code is fed on every date, including closed codes (qty 0),
+        # so their NAV series stays continuous (flat after exit).
+        for code in self._tracked_codes():
+            qty = self.holdings.get(code, 0)
+            mv = qty * prices.get(code, 0.0)
+            bc = self.buy_cost.get(code, 0.0)
+            sp = self.sell_proceeds.get(code, 0.0)
+            cum_pnl = sp + mv - bc
+            nav = self.CODE_NAV_BASE + cum_pnl
+
+            crs = self._code_rs.get(code)
+            if crs is None:
+                crs = ReturnStats(risk_free=self._risk_free, annual_days=self._annual_days)
+                self._code_rs[code] = crs
+                # Seed the zero-P&L baseline on this same date so the first point
+                # starts at BASE; the real feed below then captures first-day fees
+                # and P&L, and every period's end_value - start_value is true P&L.
+                crs.feed(date_str, self.CODE_NAV_BASE)
+
+            buy_cnt, sell_cnt = self._code_pending.get(code, (0, 0))
+            crs.feed(date_str, nav, buy_cnt, sell_cnt)
+
+        self._code_pending.clear()
+
+    @staticmethod
+    def _code_period_entry(crs, period_stats):
+        """
+        Build one code's stats for a single ReturnStats period bucket
+        ('all' _PeriodStats or a year _PeriodStats).
+
+        All ratio metrics come from ReturnStats; 'return' is the period P&L
+        amount = end_value - start_value (the seeded BASE cancels out).
+        """
+        metrics = period_stats.metrics(crs.risk_free, crs.annual_days)
+        entry = dict(metrics) if metrics else {}
+        if period_stats.start_value is not None:
+            entry['return'] = period_stats.end_value - period_stats.start_value
+        else:
+            entry['return'] = 0.0
+        return entry
+
+    def result(self):
+        """
+        Return performance metrics.
+
+        Top-level keys are 'all' plus one per calendar year, exactly matching
+        ReturnStats.result(). Every entry is the portfolio ReturnStats metrics
+        plus a 'codes' dict:
+
+            {
+              'all':  { ...portfolio metrics..., 'codes': {code: {...}} },
+              '2024': { ...portfolio metrics..., 'codes': {code: {...}} },
+              ...
+            }
+
+        Each code entry for a year contains the ReturnStats metrics computed on
+        that code's own P&L curve (total_return, annualized_return, volatility,
+        max_drawdown, sharpe_ratio, buy/sell counts) plus:
+            return: period P&L amount
+        The 'all' code entry additionally carries current cumulative snapshot:
+            buy_cost, sell_proceeds, market_value, quantity.
+        """
+        out = self._rs.result()
+
+        for period_key in list(out.keys()):
+            period_out = out[period_key]
+            if period_out is None:
+                period_out = {}
+                out[period_key] = period_out
+
+            codes_stats = {}
+            for code, crs in self._code_rs.items():
+                if period_key == 'all':
+                    period_stats = crs._full
+                else:
+                    period_stats = crs._years.get(period_key)
+                    if period_stats is None:
+                        continue
+
+                entry = self._code_period_entry(crs, period_stats)
+
+                if period_key == 'all':
+                    # authoritative cumulative P&L per the definition
+                    qty = self.holdings.get(code, 0)
+                    bc = self.buy_cost.get(code, 0.0)
+                    sp = self.sell_proceeds.get(code, 0.0)
+                    mv = qty * self._latest_prices.get(code, 0.0)
+                    entry['return'] = sp + mv - bc
+                    entry['buy_cost'] = bc
+                    entry['sell_proceeds'] = sp
+                    entry['market_value'] = mv
+                    entry['quantity'] = qty
+
+                codes_stats[code] = entry
+
+            period_out['codes'] = codes_stats
+
+        return out
+
+    def reset(self):
+        """Clear all state."""
+        self.cash = self.init_cash
+        self.holdings.clear()
+        self.buy_cost.clear()
+        self.sell_proceeds.clear()
+        self._pending_buys = 0
+        self._pending_sells = 0
+        self._code_pending.clear()
+        self._latest_prices.clear()
+        self._code_rs.clear()
+        self._rs.reset()
 
 
 if __name__ == "__main__":
