@@ -2,6 +2,7 @@
 zta.py - streaming technical analysis indicator library
 
 Streaming indicator computation:
+- Supported indicators: MA, BOLL, LRL (LinearReg Line)
 - Each feed of one bar produces the indicator value for that bar (None when not enough data).
 - Multi-granularity aggregation: feeding a list of bars first aggregates them into one bar,
   enabling weekly/monthly-level indicator calculation.
@@ -9,6 +10,10 @@ Streaming indicator computation:
 ReturnStats computation:
 - Overall + per-year metrics:
 - total return, annualized return (CAGR), volatility, max drawdown, Sharpe ratio.
+
+StEvaluator:
+- Multi-code strategy evaluator tracking cash, holdings, trades and fees.
+- Provides portfolio/per-code performance, market value and exposure.
 
 Usage:
     ma = MA(period=5)
@@ -37,11 +42,13 @@ from collections import deque
 import copy
 import datetime
 import math
+import numbers
 import sys
 
 
 def main(argv):
     boller = BOLL()
+    lrler = LRL(20)
     data = [
         {"time": "20261112", "close": 43.44},
         {"time": "20261113", "close": 42.67},
@@ -67,6 +74,7 @@ def main(argv):
     for bar in data:
         print(bar)
         boller.feed(bar)
+        lrler.feed(bar["close"])
     res = boller.value
     print("Calculated:", res)
     groundtruth = { "mid": 43.55, "upper": 46.22, "lower": 40.87 }
@@ -74,17 +82,21 @@ def main(argv):
     for k in res.keys():
         if not math.isclose(res[k], groundtruth[k], abs_tol=0.005):
             raise Exception(f"ERROR Mismatch {k}: {groundtruth[k]} {res[k]}")
+    print(lrler.value, lrler.extrapolate(1))
     print("OK")
 
 
 def aggregate_bars(bars):
     """
-    Aggregate a batch of OHLCV bars into a single bar.
-    open = first bar's open; close = last bar's close; high = max; low = min; volume = sum.
-    Missing fields are omitted from the result.
+    Aggregate a batch of OHLCV bar dicts into one, or a list of values into one value:
+    open = first open; close = last close; high = max; low = min; volume = sum.
+    Missing fields are omitted.
+    A list of numbers aggregates to the last number (same as close = last close).
     """
     if not bars:
         return {}
+    if isinstance(bars[0], numbers.Number): # value list
+        return bars[-1]
     result = {}
     first = bars[0]
     last = bars[-1]
@@ -111,16 +123,17 @@ class Indicator:
     """
     Base class for streaming indicators.
 
-    feed(dict)  — feed one bar, return the current indicator value; None if not enough data
-    feed(list)  — first aggregate the list into one bar, then feed it, supporting
-                   coarser granularities like weekly / monthly
+    feed(dict)   — feed one bar, return the current indicator value; None if not enough data
+    feed(number) — feed one price
+    feed(list)   — first aggregate the list (bars/values) into one, then feed it, supporting
+                    coarser granularities like weekly / monthly
     """
 
     def __init__(self, price_field='close'):
         self.price_field = price_field
 
     def _normalize(self, bar_or_bars):
-        """Normalize input to a single bar dict. A list input is aggregated first."""
+        """Aggregate a list input; pass a single bar/price through."""
         if isinstance(bar_or_bars, list):
             return aggregate_bars(bar_or_bars)
         return bar_or_bars
@@ -131,11 +144,14 @@ class Indicator:
 
     def feed(self, bar_or_bars):
         """
-        Feed one bar (or a batch of bars to be aggregated), return the current indicator value.
+        Feed one bar/price (or a batch of bars/prices to be aggregated), return the current indicator value.
         Returns None when not enough data or price is missing.
         """
         bar = self._normalize(bar_or_bars)
-        price = self._get_price(bar)
+        if isinstance(bar, numbers.Number) and not isinstance(bar, bool):
+            price = bar
+        else:
+            price = self._get_price(bar)
         if price is None:
             return None
         return self._update(price)
@@ -417,6 +433,25 @@ class ReturnStats:
         self._years = {}        # { '2024': _PeriodStats, ... }
         self._current_year = None
 
+    def start(self, date_str, value):
+        """
+        Set the baseline before the first feed, if needed
+
+        The return will be produced from this baseline.
+        If start() is not called, the first feeded value is treated as baseline.
+        """
+        if self._prev_date is not None:
+            raise RuntimeError("ReturnStats.start() must be called before the first feed")
+
+        date = datetime.date(int(date_str[:4]), int(date_str[4:6]), int(date_str[6:8]))
+        year = date_str[:4]
+        self._full.start(date, value)
+        self._years[year] = self.__class__._PeriodStats()
+        self._years[year].start(date, value)
+        self._current_year = year
+        self._prev_value = value
+        self._prev_date = date
+
     def feed(self, date_str, value, buy=0, sell=0):
         """
         Feed one daily data point.
@@ -430,13 +465,12 @@ class ReturnStats:
         year = date_str[:4]
 
         if self._prev_value is None:
-            # first data point — no daily return yet
-            self._full.start(date, value)
-            self._years[year] = self.__class__._PeriodStats()
-            self._years[year].start(date, value)
-            self._current_year = year
-            self._prev_value = value
-            self._prev_date = date
+            # no explicit start — first data point only initializes the series
+            self.start(date_str, value)
+            self._full.buy_count += buy
+            self._full.sell_count += sell
+            self._years[year].buy_count += buy
+            self._years[year].sell_count += sell
             return
 
         daily_ret = (value / self._prev_value) - 1.0
@@ -461,6 +495,7 @@ class ReturnStats:
         Each value is a dict: {total_return, annualized_return, volatility,
         max_drawdown, sharpe_ratio}, or None if insufficient data.
         """
+        # print(self._full.start_value, self._full.end_value)
         out = {'all': self._full.metrics(self.risk_free, self.annual_days)}
         for year in sorted(self._years.keys()):
             out[year] = self._years[year].metrics(self.risk_free, self.annual_days)
@@ -627,7 +662,7 @@ class StEvaluator:
         cost = price * quantity
         fee = cost * self.buy_fee_rate
         total_cost = cost + fee
-        if total_cost > self.cash and not math.isclose(total_cost, self.cash, rel_tol=self._EPS, abs_tol=self._EPS):
+        if not self.affordable(price, quantity):
             raise ValueError(
                 f"StEvaluator.buy: insufficient cash, need {total_cost:.6f} "
                 f"but available {self.cash:.6f} for code '{code}'"
@@ -635,6 +670,7 @@ class StEvaluator:
         self.cash -= total_cost
         self.holdings[code] = self.holdings.get(code, 0.0) + quantity
         self.buy_cost[code] = self.buy_cost.get(code, 0.0) + total_cost
+        self._latest_prices[code] = price
         self._pending_buys += 1
         pending = self._code_pending.setdefault(code, [0, 0])
         pending[0] += 1
@@ -658,10 +694,11 @@ class StEvaluator:
         self.cash += net_proceeds
         remaining = held - quantity
         if remaining <= 0.0 or math.isclose(remaining, 0.0, rel_tol=self._EPS, abs_tol=self._EPS):
-            del self.holdings[code]
+            self.holdings[code] = 0
         else:
             self.holdings[code] = remaining
         self.sell_proceeds[code] = self.sell_proceeds.get(code, 0.0) + net_proceeds
+        self._latest_prices[code] = price
         self._pending_sells += 1
         pending = self._code_pending.setdefault(code, [0, 0])
         pending[1] += 1
@@ -670,7 +707,33 @@ class StEvaluator:
         """Return current cash balance."""
         return self.cash
 
-    def getpos(self, code=None):
+    def affordable(self, price, quantity, cash=None):
+        """
+        Return whether buying `quantity` shares at `price` is affordable with
+        `cash` (default: current cash), including the buy fee.
+        """
+        if cash is None:
+            cash = self.cash
+        total = price * quantity * (1.0 + self.buy_fee_rate)
+        return total <= cash or math.isclose(total, cash, rel_tol=self._EPS, abs_tol=self._EPS)
+
+    def buypower(self, price, cash=None):
+        """
+        Return the max integer share count buyable at `price` with `cash`
+        (default: current cash), including the buy fee.
+        """
+        if cash is None:
+            cash = self.cash
+        if price <= 0:
+            raise ValueError(f"StEvaluator.buypower: price must be positive, got {price}")
+        qty = int(math.floor(cash / (price * (1.0 + self.buy_fee_rate))))
+        # At an exact-integer boundary float division may round down to qty-1;
+        # accept qty+1 when affordable.
+        if self.affordable(price, qty + 1, cash):
+            qty += 1
+        return qty
+
+    def position(self, code=None):
         """
         Return stock holdings.
 
@@ -679,7 +742,35 @@ class StEvaluator:
         """
         if code is not None:
             return self.holdings.get(code, 0)
+        if len(self.holdings) == 1 and "" in self.holdings:
+            return self.holdings[""]
         return dict(self.holdings)
+
+    def mktvalue(self, code=None):
+        """
+        Return holdings market value using each code's latest price.
+
+        code None: scalar for the default code '', otherwise {code: market_value}.
+        code given: that code's market value (0 if no position).
+        """
+        if code is not None:
+            return self.holdings.get(code, 0) * self._latest_prices.get(code, 0.0)
+        values = {
+            c: qty * self._latest_prices.get(c, 0.0) for c, qty in self.holdings.items()
+        }
+        if len(values) == 1 and "" in values:
+            return values[""]
+        return values
+
+    def exposure(self):
+        """Return total holdings market value divided by total assets."""
+        market_value = sum(
+            qty * self._latest_prices.get(code, 0.0) for code, qty in self.holdings.items()
+        )
+        total_value = market_value + self.cash
+        if total_value < 0.001:
+            return 0.0
+        return market_value / total_value
 
     def feed(self, date_str, value):
         """
@@ -699,12 +790,16 @@ class StEvaluator:
             if code not in prices:
                 raise ValueError(f"StEvaluator.feed: missing price for held code '{code}'")
 
-        self._latest_prices = dict(prices)
+        self._latest_prices.update(prices)
 
         # ---- portfolio level: total NAV = cash + holdings market value ----
         total_value = self.cash
         for code, qty in self.holdings.items():
             total_value += qty * prices[code]
+        if self._rs._prev_value is None:
+            # The evaluator starts at init_cash, so first-day fees and P&L are
+            # included instead of being hidden in the initial baseline.
+            self._rs.start(date_str, self.init_cash)
         self._rs.feed(date_str, total_value, self._pending_buys, self._pending_sells)
         self._pending_buys = 0
         self._pending_sells = 0
@@ -724,10 +819,9 @@ class StEvaluator:
             if crs is None:
                 crs = ReturnStats(risk_free=self._risk_free, annual_days=self._annual_days)
                 self._code_rs[code] = crs
-                # Seed the zero-P&L baseline on this same date so the first point
-                # starts at BASE; the real feed below then captures first-day fees
-                # and P&L, and every period's end_value - start_value is true P&L.
-                crs.feed(date_str, self.CODE_NAV_BASE)
+                # Zero-P&L baseline; the feed below captures first-day fees and
+                # P&L, so every period's end_value - start_value is true P&L.
+                crs.start(date_str, self.CODE_NAV_BASE)
 
             buy_cnt, sell_cnt = self._code_pending.get(code, (0, 0))
             crs.feed(date_str, nav, buy_cnt, sell_cnt)
