@@ -8,6 +8,7 @@
 #pragma once
 
 #include <cstddef>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -30,6 +31,10 @@ struct DaemonConfig {
 
 	// Configured markets.
 	std::vector<zstfs::MarketDef> markets;
+
+	// market -> (security_type, or "*") -> output decimal places.
+	// optional, default 3.
+	std::map<std::string, std::map<std::string, int>> price_ticks;
 
 	// logs
 	std::string logfile;

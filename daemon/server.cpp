@@ -546,7 +546,7 @@ static void AppendSymbolJson(JsonOut &out, const zstfs::Symbol &symbol)
 	out.put("]}");
 }
 
-static void AppendBarJson(JsonOut &out, const zstfs::Bar &bar)
+static void AppendBarJson(JsonOut &out, const zstfs::Bar &bar, int price_precision)
 {
 	out.printf("{\"symbol_id\":%u,\"frequency\":", bar.symbol_id);
 	out.put_str(FrequencyName(bar.frequency));
@@ -556,21 +556,17 @@ static void AppendBarJson(JsonOut &out, const zstfs::Bar &bar)
 	out.put_str(StateName(bar.state));
 	if (bar.state == zstfs::BarState::Normal)
 	{
-		out.put(",\"open\":");
-		out.put_float(bar.open);
-		out.put(",\"high\":");
-		out.put_float(bar.high);
-		out.put(",\"low\":");
-		out.put_float(bar.low);
-		out.put(",\"close\":");
-		out.put_float(bar.close);
+		out.printf(",\"open\":%.*f,\"high\":%.*f,\"low\":%.*f,\"close\":%.*f",
+			price_precision, bar.open, price_precision, bar.high,
+			price_precision, bar.low, price_precision, bar.close);
 		out.put(",\"volume\":");
 		out.put_float(bar.volume);
 	}
 	out.put_char('}');
 }
 
-HttpResponse HandleRequest(zstfs::Markets* markets, HttpRequest &request)
+HttpResponse HandleRequest(zstfs::Markets *markets, const DaemonConfig &config,
+	HttpRequest &request)
 {
 	// json_time times json dump by calling timer.mark() on return
 	struct JsonTime
@@ -951,6 +947,22 @@ HttpResponse HandleRequest(zstfs::Markets* markets, HttpRequest &request)
 	if (it == query.end() || !ParseFrequency(it->second, &frequency))
 		return LoggedError(400, "frequency is required");
 
+	// Determine precision by security_type, falling back to the "*" key
+	int price_precision = 3;	// defaults to 3
+	const auto tick_market = config.price_ticks.find(parts[2]);
+	if (tick_market != config.price_ticks.end())
+	{
+		const std::map<std::string, int> &tick_map = tick_market->second;
+		std::map<std::string, int>::const_iterator tick_it = tick_map.end();
+		zstfs::Symbol tick_symbol = {};
+		if (market->symbols().get(symbol_id, &tick_symbol).ok())
+			tick_it = tick_map.find(tick_symbol.security_type);
+		if (tick_it == tick_map.end())
+			tick_it = tick_map.find("*");
+		if (tick_it != tick_map.end())
+			price_precision = tick_it->second;
+	}
+
 	if (is_single_bar)
 	{
 		std::string time_str;
@@ -962,7 +974,7 @@ HttpResponse HandleRequest(zstfs::Markets* markets, HttpRequest &request)
 		if (!status.ok()) return ErrorResponse(StatusCode(status), status.message());
 		JsonOut out(256);
 		out.put("{\"bar\":");
-		AppendBarJson(out, bar);
+		AppendBarJson(out, bar, price_precision);
 		out.put_char('}');
 		return OkJson(out.str());
 	}
@@ -985,7 +997,7 @@ HttpResponse HandleRequest(zstfs::Markets* markets, HttpRequest &request)
 	{
 		if (i > 0)
 			out.put_char(',');
-		AppendBarJson(out, bars[i]);
+		AppendBarJson(out, bars[i], price_precision);
 	}
 	out.put("]}");
 	return OkJson(out.str());
@@ -1214,7 +1226,7 @@ HttpResponse RequestWorker::handle(HttpRequest &request)
 	{
 		return ErrorResponse(500, markets_ ? markets_->status().message() : "market initialization failed");
 	}
-	return HandleRequest(markets_.get(), request);
+	return HandleRequest(markets_.get(), config_, request);
 }
 
 class HttpServer::Impl {

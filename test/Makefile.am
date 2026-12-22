@@ -1,5 +1,5 @@
-check_PROGRAMS = test_api test_calendar test_codec test_active
-TESTS = test_api test_calendar test_codec test_active
+check_PROGRAMS = test_api test_calendar test_codec test_active test_price_tick
+TESTS = test_api test_calendar test_codec test_active test_price_tick
 AM_CXXFLAGS = -pthread
 AM_LDFLAGS = -pthread
 
@@ -19,3 +19,7 @@ test_active_SOURCES = test_active.cpp
 test_active_CPPFLAGS = -I$(top_srcdir)/include -I$(top_srcdir)/libzstfs
 test_active_LDFLAGS = -pthread
 test_active_LDADD = $(top_builddir)/libzstfs/libzstfs.a $(top_builddir)/libconfig/libconfig.a
+
+test_price_tick_SOURCES = test_price_tick.cpp ../daemon/config.cpp
+test_price_tick_CPPFLAGS = -I$(top_srcdir)/include -I$(top_srcdir)/libconfig
+test_price_tick_LDADD = $(top_builddir)/libzstfs/libzstfs.a $(top_builddir)/libconfig/libconfig.a

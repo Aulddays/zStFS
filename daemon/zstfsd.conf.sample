@@ -19,5 +19,9 @@ markets:	# Market definitions
 		schedule = "CNA"
 
 		#fields = "ohlcv"	# ohlcv/cv  default: ohlcv
+
+		# Bar JSON price precision (optional, default 0.001; output only).
+		#price_tick = 0.01
+		#price_tick: { * = 0.01; etf = 0.001 }
 	}
 }

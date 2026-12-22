@@ -13,6 +13,7 @@
 //   compressed_cache_mb     - compressed page cache size in MB (0 = default)
 //   decoded_cache_mb        - decoded record cache size in MB (0 = default)
 //   markets                 - named market definitions (see libzstfs)
+//   markets.<name>.price_tick - bar JSON price precision (optional)
 //
 // Sane defaults are applied for optional fields; root_path and markets are
 // required.
@@ -20,17 +21,20 @@
 #include "config.h"
 
 #include <cerrno>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <sys/stat.h>
 
 #include "libconfig.h"
 #include "zstfs/market.h"
+#include <zstfs/pe_log.h>
 
 namespace zstfsd {
 
 // Forward declarations of internal helpers defined at the bottom of this file.
 static std::string format_parse_error(const config_t* cfg);
+static bool ParseTickPrecision(const config_setting_t *setting, int *out);
 
 // =============================================================================
 // Public API
@@ -85,6 +89,50 @@ zstfs::Status LoadDaemonConfig(const std::string& config_path, DaemonConfig* out
 	zstfs::Status status = zstfs::LoadMarketsConfig(config_path, &result.markets);
 	if (!status.ok()) return status;
 
+	// price_tick: scalar, or a security_type group with "*" fallback.
+	// Daemon-only: affects bar JSON output, never stored data.
+	config_setting_t *markets_group = config_lookup(&cfg, "markets");
+	if (markets_group != NULL)
+	{
+		int market_count = config_setting_length(markets_group);
+		for (int i = 0; i < market_count; ++i)
+		{
+			config_setting_t *market_setting = config_setting_get_elem(markets_group, i);
+			const char *market_name = config_setting_name(market_setting);
+			config_setting_t *tick_setting = config_setting_get_member(market_setting, "price_tick");
+			if (tick_setting == NULL)
+				continue;
+
+			const std::string market_label = market_name != NULL ? market_name : std::to_string(i);
+			if (config_setting_type(tick_setting) != CONFIG_TYPE_GROUP)
+			{
+				int precision = 0;
+				if (!ParseTickPrecision(tick_setting, &precision))
+				{
+					PELOG_ERROR_RETURN((PLV_ERROR, "%s Invalid price_tick config", market_label.c_str()),
+						zstfs::Status::Error(zstfs::ErrorCode::InvalidArgument, market_label + "Invalid price_tick config"));
+				}
+				result.price_ticks[market_label]["*"] = precision;
+			}
+			else
+			{
+				int member_count = config_setting_length(tick_setting);
+				for (int j = 0; j < member_count; ++j)
+				{
+					config_setting_t *member = config_setting_get_elem(tick_setting, j);
+					const char *key = config_setting_name(member);
+					int precision = 0;
+					if (key == NULL || *key == '\0' || !ParseTickPrecision(member, &precision))
+					{
+						PELOG_ERROR_RETURN((PLV_ERROR, "%s Invalid price_tick config", market_label.c_str()),
+							zstfs::Status::Error(zstfs::ErrorCode::InvalidArgument, market_label + "Invalid price_tick config"));
+					}
+					result.price_ticks[market_label][key] = precision;
+				}
+			}
+		}
+	}
+
 	// logging
 	result.logfile = config_get_string(&cfg, "logfile", "");
 	result.logrotate_filesize_kb = config_get_int(&cfg, "logrotate_filesize_kb", -1);
@@ -98,6 +146,39 @@ zstfs::Status LoadDaemonConfig(const std::string& config_path, DaemonConfig* out
 
 // =============================================================================
 // Internal helpers
+
+// Converts a 0.01/0.001 tick literal to decimal places (2/3).
+static bool ParseTickPrecision(const config_setting_t *setting, int *out)
+{
+	if (setting == NULL || out == NULL)
+		return false;
+
+	double value = 0.0;
+	switch (config_setting_type(setting))
+	{
+	case CONFIG_TYPE_FLOAT:
+		value = config_setting_get_float(setting);
+		break;
+	case CONFIG_TYPE_INT:
+		value = static_cast<double>(config_setting_get_int(setting));
+		break;
+	case CONFIG_TYPE_INT64:
+		value = static_cast<double>(config_setting_get_int64(setting));
+		break;
+	default:
+		return false;
+	}
+
+	if (std::fabs(value - 0.01) < 1e-9)
+		*out = 2;
+	else if (std::fabs(value - 0.001) < 1e-9)
+		*out = 3;
+	else if (std::fabs(value - 0.0001) < 1e-9)
+		*out = 4;
+	else
+		return false;
+	return true;
+}
 
 // Builds a formatted parse error message including file, line, and text.
 static std::string format_parse_error(const config_t* cfg) {
