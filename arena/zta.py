@@ -75,14 +75,14 @@ def main(argv):
         print(bar)
         boller.feed(bar)
         lrler.feed(bar["close"])
-    res = boller.value
+    res = boller.value()
     print("Calculated:", res)
     groundtruth = { "mid": 43.55, "upper": 46.22, "lower": 40.87 }
     print("Ground truth:", groundtruth)
     for k in res.keys():
         if not math.isclose(res[k], groundtruth[k], abs_tol=0.005):
             raise Exception(f"ERROR Mismatch {k}: {groundtruth[k]} {res[k]}")
-    print(lrler.value, lrler.extrapolate(1))
+    print(lrler.value(), lrler.extrapolate(1))
     print("OK")
 
 
@@ -167,9 +167,12 @@ class Indicator:
         """
         return copy.deepcopy(self)
 
-    @property
-    def value(self):
-        """Current indicator value (read-only, does not feed new data). None when not enough data."""
+    def value(self, accept_incomplete=False):
+        """
+        Current indicator value (does not feed new data); None when not enough data.
+        accept_incomplete=True computes over the available prefix while the window
+        is still filling, if applicable.
+        """
         raise NotImplementedError
 
 
@@ -202,10 +205,12 @@ class MA(Indicator):
             return self._sum / self.period
         return None
 
-    @property
-    def value(self):
-        if len(self._window) == self.period:
+    def value(self, accept_incomplete=False):
+        n = len(self._window)
+        if n == self.period:
             return self._sum / self.period
+        if accept_incomplete and n > 0:
+            return self._sum / n
         return None
 
     def reset(self):
@@ -285,11 +290,31 @@ class BOLL(Indicator):
             'lower': mid - self.k * std,
         }
 
-    @property
-    def value(self):
-        if len(self._window) >= self._max_period:
+    def value(self, accept_incomplete=False):
+        n = len(self._window)
+        if n >= self._max_period:
             return self._calc()
-        return None
+        if not accept_incomplete:
+            return None
+
+        # The mean and std windows fill independently; use each prefix length.
+        ma_n = min(n, self.period)
+        std_n = min(n, self.std_period)
+        # Bessel std divides by std_n - 1, so std needs at least 2 points.
+        if std_n < 2:
+            return None
+
+        mid = self._ma_sum / ma_n
+        std_mean = self._std_sum / std_n
+        variance = (self._std_sum_sq / std_n - std_mean * std_mean) * std_n / (std_n - 1)
+        if variance < 0:
+            variance = 0.0
+        std = math.sqrt(variance)
+        return {
+            'upper': mid + self.k * std,
+            'mid': mid,
+            'lower': mid - self.k * std,
+        }
 
     def reset(self):
         self._window.clear()
@@ -375,22 +400,33 @@ class LRL(Indicator):
             'intercept': intercept,
         }
 
-    @property
-    def value(self):
-        """Current LRL value dict, or None if window not full."""
-        if len(self._window) == self.period:
+    def value(self, accept_incomplete=False):
+        n = len(self._window)
+        if n == self.period:
             return self._calc()
-        return None
+        # A line needs 2 points; x positions during fill are 0..n-1.
+        if not accept_incomplete or n < 2:
+            return None
+        sum_x = n * (n - 1) / 2.0
+        sum_x2 = (n - 1) * n * (2 * n - 1) / 6.0
+        denom = n * sum_x2 - sum_x * sum_x
+        slope = (n * self._sum_xy - sum_x * self._sum_y) / denom
+        intercept = (self._sum_y - slope * sum_x) / n
+        return {
+            'value': slope * (n - 1) + intercept,
+            'slope': slope,
+            'intercept': intercept,
+        }
 
-    def extrapolate(self, days):
+    def extrapolate(self, days, accept_incomplete=False):
         """
         Extrapolate the regression line `days` bars beyond the current bar.
-        days=0 gives the current value; days=1 gives the next-bar extrapolation, etc.
-        Returns None if the window is not yet full.
+        days=0 gives the current value; days=1 gives the next-bar extrapolation.
+        Returns None below the minimum 2 points, or when incomplete is rejected.
         """
-        if len(self._window) != self.period:
+        calc = self.value(accept_incomplete)
+        if calc is None:
             return None
-        calc = self._calc()
         return calc['value'] + calc['slope'] * days
 
     def reset(self):
@@ -414,6 +450,8 @@ class ReturnStats:
         result = rs.result()   # -> {'all': {...}, '2024': {...}, '2025': {...}, ...}
 
     Metrics (per period):
+        profit             — absolute value change (end - start)
+        annualized_profit  — profit scaled by 365 / calendar days
         total_return       — total return over the period (end / start - 1)
         annualized_return  — CAGR, based on calendar days (365-day year)
         volatility         — annualized daily return std dev (annual_days = 252 by default)
@@ -492,14 +530,18 @@ class ReturnStats:
         """
         Return all computed metrics as a dict.
         Keys: 'all' for full period, plus one per calendar year (sorted).
-        Each value is a dict: {total_return, annualized_return, volatility,
-        max_drawdown, sharpe_ratio}, or None if insufficient data.
+        Each value is a dict: {profit, annualized_profit, total_return,
+        annualized_return, volatility, max_drawdown, sharpe_ratio}, or None
+        if insufficient data.
         """
         # print(self._full.start_value, self._full.end_value)
         out = {'all': self._full.metrics(self.risk_free, self.annual_days)}
         for year in sorted(self._years.keys()):
             out[year] = self._years[year].metrics(self.risk_free, self.annual_days)
         return out
+    
+    def getvalue(self):
+        return self._prev_value
 
     def reset(self):
         """Clear all state."""
@@ -570,8 +612,10 @@ class ReturnStats:
             """
             if self.start_value is None or self.n_returns == 0 or self.start_value == 0:
                 return None
+            profit = self.end_value - self.start_value
             total_ret = self.end_value / self.start_value - 1.0
             calendar_days = (self.end_date - self.start_date).days
+            annualized_profit = profit * 365.0 / calendar_days if calendar_days > 0 else 0.0
             # CAGR — annualized return using calendar days (365-day year)
             if calendar_days > 0 and self.end_value > 0 and self.start_value > 0:
                 cagr = (self.end_value / self.start_value) ** (365.0 / calendar_days) - 1.0
@@ -590,6 +634,8 @@ class ReturnStats:
             else:
                 sharpe = 0.0
             return {
+                'profit': profit,
+                'annualized_profit': annualized_profit,
                 'total_return': total_ret,
                 'annualized_return': cagr,
                 'volatility': annual_vol,
@@ -831,19 +877,19 @@ class StEvaluator:
     @staticmethod
     def _code_period_entry(crs, period_stats):
         """
-        Build one code's stats for a single ReturnStats period bucket
-        ('all' _PeriodStats or a year _PeriodStats).
+        Build one code's stats for a single ReturnStats period bucket.
 
-        All ratio metrics come from ReturnStats; 'return' is the period P&L
-        amount = end_value - start_value (the seeded BASE cancels out).
+        Ratio metrics are omitted because CODE_NAV_BASE is not the code's
+        allocated capital; P&L amounts and trade counts are independent of it.
         """
         metrics = period_stats.metrics(crs.risk_free, crs.annual_days)
-        entry = dict(metrics) if metrics else {}
-        if period_stats.start_value is not None:
-            entry['return'] = period_stats.end_value - period_stats.start_value
-        else:
-            entry['return'] = 0.0
-        return entry
+        if metrics is None:
+            return {}
+        return {
+            'profit': metrics['profit'],
+            'buy': metrics['buy'],
+            'sell': metrics['sell'],
+        }
 
     def result(self):
         """
@@ -859,11 +905,10 @@ class StEvaluator:
               ...
             }
 
-        Each code entry for a year contains the ReturnStats metrics computed on
-        that code's own P&L curve (total_return, annualized_return, volatility,
-        max_drawdown, sharpe_ratio, buy/sell counts) plus:
-            return: period P&L amount
-        The 'all' code entry additionally carries current cumulative snapshot:
+        Each code entry contains period P&L and trade counts:
+            profit, buy, sell.
+        Ratio metrics from the synthetic code NAV are omitted.
+        The 'all' code entry additionally carries the current snapshot:
             buy_cost, sell_proceeds, market_value, quantity.
         """
         out = self._rs.result()
@@ -886,12 +931,10 @@ class StEvaluator:
                 entry = self._code_period_entry(crs, period_stats)
 
                 if period_key == 'all':
-                    # authoritative cumulative P&L per the definition
                     qty = self.holdings.get(code, 0)
                     bc = self.buy_cost.get(code, 0.0)
                     sp = self.sell_proceeds.get(code, 0.0)
                     mv = qty * self._latest_prices.get(code, 0.0)
-                    entry['return'] = sp + mv - bc
                     entry['buy_cost'] = bc
                     entry['sell_proceeds'] = sp
                     entry['market_value'] = mv

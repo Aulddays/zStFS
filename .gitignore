@@ -31,6 +31,7 @@ test/test_api
 test/test_calendar
 test/test_active
 test/test_codec
+test/test_price_tick
 test/*.trs
 testrun/
 daemon/zstfsd
@@ -53,3 +54,7 @@ st_*.py
 test_*.py
 *.log
 arena/**/test*
+arena/data
+arena/**/*.json
+arena/**/*.txt
+arena/**/*.res
