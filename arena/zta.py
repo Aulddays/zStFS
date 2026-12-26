@@ -2,7 +2,9 @@
 zta.py - streaming technical analysis indicator library
 
 Streaming indicator computation:
-- Supported indicators: MA, BOLL, LRL (LinearReg Line)
+- Supported indicators:
+  MA, EMA, Stdev, ATR, Bands (generic mid +/- k*width composition skeleton),
+  BOLL / Keltner / STARC (Bands presets), Envelope, LRL, RegressionChannel
 - Each feed of one bar produces the indicator value for that bar (None when not enough data).
 - Multi-granularity aggregation: feeding a list of bars first aggregates them into one bar,
   enabling weekly/monthly-level indicator calculation.
@@ -47,43 +49,8 @@ import sys
 
 
 def main(argv):
-    boller = BOLL()
-    lrler = LRL(20)
-    data = [
-        {"time": "20261112", "close": 43.44},
-        {"time": "20261113", "close": 42.67},
-        {"time": "20261116", "close": 42.2},
-        {"time": "20261117", "close": 42.31},
-        {"time": "20261118", "close": 42.29},
-        {"time": "20261119", "close": 42.21},
-        {"time": "20261120", "close": 40.71},
-        {"time": "20261123", "close": 42.55},
-        {"time": "20261124", "close": 42.38},
-        {"time": "20261125", "close": 42.95},
-        {"time": "20261126", "close": 44.15},
-        {"time": "20261127", "close": 45.05},
-        {"time": "20261130", "close": 44.92},
-        {"time": "20261201", "close": 44.5},
-        {"time": "20261202", "close": 43.93},
-        {"time": "20261203", "close": 44.46},
-        {"time": "20261204", "close": 45.2},
-        {"time": "20261207", "close": 44.57},
-        {"time": "20261208", "close": 45.46},
-        {"time": "20261209", "close": 44.95},
-    ]
-    for bar in data:
-        print(bar)
-        boller.feed(bar)
-        lrler.feed(bar["close"])
-    res = boller.value()
-    print("Calculated:", res)
-    groundtruth = { "mid": 43.55, "upper": 46.22, "lower": 40.87 }
-    print("Ground truth:", groundtruth)
-    for k in res.keys():
-        if not math.isclose(res[k], groundtruth[k], abs_tol=0.005):
-            raise Exception(f"ERROR Mismatch {k}: {groundtruth[k]} {res[k]}")
-    print(lrler.value(), lrler.extrapolate(1))
-    print("OK")
+    _unittest()
+    return 0
 
 
 def aggregate_bars(bars):
@@ -148,6 +115,16 @@ class Indicator:
         Returns None when not enough data or price is missing.
         """
         bar = self._normalize(bar_or_bars)
+        return self._feed_bar(bar)
+
+    def _feed_bar(self, bar):
+        """
+        Consume one normalized bar/scalar.
+
+        The default path extracts the configured price_field and feeds a scalar
+        to _update. Indicators needing the full bar override this hook: ATR
+        reads high/low/close, Bands forwards the bar to its child indicators.
+        """
         if isinstance(bar, numbers.Number) and not isinstance(bar, bool):
             price = bar
         else:
@@ -219,108 +196,441 @@ class MA(Indicator):
 
 
 # ---------------------------------------------------------------------------
-#  BOLL - Bollinger Bands
+#  EMA - exponential moving average
 
-class BOLL(Indicator):
+class EMA(Indicator):
     """
-    Bollinger Bands.
+    Exponential Moving Average (generic exponential smoothing).
 
-    period:       MA (middle band) period, default 20
-    std_period:   std dev period; None means same as period (default)
-    k:            std dev multiplier, default 2.0
+    The first EMA value is seeded with the SMA of the first `period` prices,
+    matching common charting packages; afterwards
+        EMA = alpha * x + (1 - alpha) * prev_EMA.
+
+    period:       seed window length (SMA of the first `period` values)
+    alpha:        smoothing factor (weight of the new value), in (0, 1].
+                  None (default) uses the standard EMA span convention
+                  alpha = 2 / (period + 1). Wilder/RMA smoothing is the same
+                  recurrence with alpha = 1 / period.
     price_field:  price field to use, default 'close'
-
-    Returns dict: {'upper': ..., 'mid': ..., 'lower': ...}
-    Output is available only when both windows are full.
     """
 
-    def __init__(self, period=20, std_period=None, k=2.0, price_field='close'):
+    def __init__(self, period, alpha=None, price_field='close'):
         super().__init__(price_field)
         if period <= 0:
-            raise ValueError("BOLL period must be positive")
-        if std_period is None:
-            std_period = period
-        if std_period <= 1:
-            raise ValueError("BOLL std_period must be >= 2")
+            raise ValueError("EMA period must be positive")
+        if alpha is None:
+            alpha = 2.0 / (period + 1)
+        if not (0.0 < alpha <= 1.0):
+            raise ValueError("EMA alpha must be in (0, 1]")
         self.period = period
-        self.std_period = std_period
-        self.k = k
-        self._max_period = max(period, std_period)
-        self._window = deque()
-        self._ma_sum = 0.0
-        self._std_sum = 0.0
-        self._std_sum_sq = 0.0
+        self.alpha = alpha
+        # Prefix buffer used only for the SMA seed
+        self._window = deque(maxlen=period)
+        self._sum = 0.0
+        self._ema = None
 
     def _update(self, price):
+        if self._ema is not None:
+            self._ema = self.alpha * price + (1.0 - self.alpha) * self._ema
+            return self._ema
         self._window.append(price)
-        self._ma_sum += price
-        self._std_sum += price
-        self._std_sum_sq += price * price
-
-        # index of the element falling out of each window on this tick;
-        # negative means the window isn't full yet (nothing to drop).
-        ma_out = len(self._window) - self.period - 1
-        if ma_out >= 0:
-            self._ma_sum -= self._window[ma_out]
-
-        std_out = len(self._window) - self.std_period - 1
-        if std_out >= 0:
-            self._std_sum -= self._window[std_out]
-            self._std_sum_sq -= self._window[std_out] * self._window[std_out]
-
-        # drop the oldest element when master window is oversize
-        if len(self._window) > self._max_period:
-            self._window.popleft()
-
-        if len(self._window) >= self._max_period:
-            return self._calc()
-        return None
-
-    def _calc(self):
-        mid = self._ma_sum / self.period
-        mean = self._std_sum / self.std_period
-        # standard deviation (Bessel's correction): divide by N-1
-        variance = (self._std_sum_sq / self.std_period - mean * mean) * self.std_period / (self.std_period - 1)
-        if variance < 0:
-            variance = 0.0
-        std = math.sqrt(variance)
-        return {
-            'upper': mid + self.k * std,
-            'mid': mid,
-            'lower': mid - self.k * std,
-        }
+        self._sum += price
+        if len(self._window) < self.period:
+            return None
+        # Seed with the simple mean of the first full window
+        self._ema = self._sum / self.period
+        return self._ema
 
     def value(self, accept_incomplete=False):
+        if self._ema is not None:
+            return self._ema
         n = len(self._window)
-        if n >= self._max_period:
-            return self._calc()
-        if not accept_incomplete:
-            return None
-
-        # The mean and std windows fill independently; use each prefix length.
-        ma_n = min(n, self.period)
-        std_n = min(n, self.std_period)
-        # Bessel std divides by std_n - 1, so std needs at least 2 points.
-        if std_n < 2:
-            return None
-
-        mid = self._ma_sum / ma_n
-        std_mean = self._std_sum / std_n
-        variance = (self._std_sum_sq / std_n - std_mean * std_mean) * std_n / (std_n - 1)
-        if variance < 0:
-            variance = 0.0
-        std = math.sqrt(variance)
-        return {
-            'upper': mid + self.k * std,
-            'mid': mid,
-            'lower': mid - self.k * std,
-        }
+        if accept_incomplete and n > 0:
+            return self._sum / n
+        return None
 
     def reset(self):
         self._window.clear()
-        self._ma_sum = 0.0
-        self._std_sum = 0.0
-        self._std_sum_sq = 0.0
+        self._sum = 0.0
+        self._ema = None
+
+
+# ---------------------------------------------------------------------------
+#  Stdev - rolling standard deviation
+
+class Stdev(Indicator):
+    """
+    Rolling standard deviation over a fixed window.
+
+    period:       window length
+    ddof:         delta degrees of freedom; 1 (default) = sample std with
+                  Bessel correction (divide by N-1), 0 = population std
+                  (divide by N, the classic Bollinger Bands convention)
+    price_field:  price field to use, default 'close'
+    """
+
+    def __init__(self, period, ddof=1, price_field='close'):
+        super().__init__(price_field)
+        if period <= 0:
+            raise ValueError("Stdev period must be positive")
+        if ddof not in (0, 1):
+            raise ValueError("Stdev ddof must be 0 or 1")
+        if ddof == 1 and period < 2:
+            raise ValueError("Stdev period must be >= 2 when ddof=1")
+        self.period = period
+        self.ddof = ddof
+        self._window = deque(maxlen=period)
+        self._sum = 0.0
+        self._sum_sq = 0.0
+
+    def _update(self, price):
+        # Subtract oldest, append newest — O(1) sliding window update
+        if len(self._window) == self.period:
+            old = self._window[0]
+            self._sum -= old
+            self._sum_sq -= old * old
+        self._window.append(price)
+        self._sum += price
+        self._sum_sq += price * price
+        if len(self._window) == self.period:
+            return self._calc(self.period)
+        return None
+
+    def _calc(self, n):
+        mean = self._sum / n
+        # E[x^2] - mean^2; clamp tiny negative variance from roundoff
+        variance = self._sum_sq / n - mean * mean
+        if variance < 0:
+            variance = 0.0
+        if self.ddof == 1:
+            # Bessel's correction: divide the squared deviations by n - 1
+            variance *= n / (n - 1)
+        return math.sqrt(variance)
+
+    def value(self, accept_incomplete=False):
+        n = len(self._window)
+        if n == self.period:
+            return self._calc(n)
+        # ddof=1 needs at least 2 points; ddof=0 is defined for a single point
+        if accept_incomplete and n > self.ddof:
+            return self._calc(n)
+        return None
+
+    def reset(self):
+        self._window.clear()
+        self._sum = 0.0
+        self._sum_sq = 0.0
+
+
+# ---------------------------------------------------------------------------
+#  EWMStd - exponentially weighted moving standard deviation
+
+class EWMStd(Indicator):
+    """
+    Exponentially weighted moving standard deviation.
+
+    Mean and variance share one decay factor alpha, so both moments describe
+    the same set of exponentially weighted samples. Updating q = EMA(x^2) and
+    m = EMA(x) separately and then taking sqrt(q - m^2) can go slightly
+    negative from cancellation of two large numbers; instead maintain the
+    moments directly with the algebraically equivalent recurrence
+        delta = x - mean
+        mean  = mean + alpha * delta
+        var   = (1 - alpha) * (var + alpha * delta^2)
+    which keeps var non-negative by construction.
+
+    The first `period` values seed the mean/population variance, matching
+    EMA's SMA-seed convention; afterwards the recurrence above applies.
+
+    period:       seed window length
+    alpha:        smoothing factor, None -> 2 / (period + 1) (EMA span rule)
+    ddof:         1 (default) applies the EWM small-sample correction
+                  (2 - alpha) / (2 * (1 - alpha)); with the span alpha this
+                  equals period / (period - 1), the same factor as
+                  Stdev(ddof=1). 0 keeps the raw weighted population variance.
+    price_field:  price field to use, default 'close'
+    """
+
+    def __init__(self, period, alpha=None, ddof=1, price_field='close'):
+        super().__init__(price_field)
+        if period <= 0:
+            raise ValueError("EWMStd period must be positive")
+        if alpha is None:
+            alpha = 2.0 / (period + 1)
+        if not (0.0 < alpha <= 1.0):
+            raise ValueError("EWMStd alpha must be in (0, 1]")
+        if ddof not in (0, 1):
+            raise ValueError("EWMStd ddof must be 0 or 1")
+        # ddof=1 divides by (1-alpha), so a fully responsive alpha=1 has no
+        # effective sample left for a sample correction.
+        if ddof == 1 and alpha >= 1.0:
+            raise ValueError("EWMStd ddof=1 requires alpha < 1")
+        self.period = period
+        self.alpha = alpha
+        self.ddof = ddof
+        # Prefix buffer used only for the SMA seed
+        self._window = deque(maxlen=period)
+        self._sum = 0.0
+        self._sum_sq = 0.0
+        self._mean = None
+        self._var = None
+
+    def _update(self, price):
+        if self._mean is not None:
+            # delta must be measured against the previous mean
+            delta = price - self._mean
+            self._mean += self.alpha * delta
+            self._var = (1.0 - self.alpha) * (
+                self._var + self.alpha * delta * delta)
+            return self.value()
+        self._window.append(price)
+        self._sum += price
+        self._sum_sq += price * price
+        if len(self._window) < self.period:
+            return None
+        # Seed with the moments of the first full window (population variance)
+        mean = self._sum / self.period
+        var = self._sum_sq / self.period - mean * mean
+        self._mean = mean
+        self._var = max(var, 0.0)
+        return self.value()
+
+    def _std(self, var):
+        if self.ddof == 1:
+            var *= (2.0 - self.alpha) / (2.0 * (1.0 - self.alpha))
+        return math.sqrt(max(var, 0.0))
+
+    def value(self, accept_incomplete=False):
+        if self._var is not None:
+            return self._std(self._var)
+        n = len(self._window)
+        # Prefix before the SMA seed is ready; only available on request
+        if accept_incomplete and n > self.ddof:
+            mean = self._sum / n
+            var = self._sum_sq / n - mean * mean
+            if self.ddof == 1:
+                var *= n / (n - 1)
+            return math.sqrt(max(var, 0.0))
+        return None
+
+    def reset(self):
+        self._window.clear()
+        self._sum = 0.0
+        self._sum_sq = 0.0
+        self._mean = None
+        self._var = None
+
+
+# ---------------------------------------------------------------------------
+#  ATR - Average True Range (Wilder)
+
+class ATR(Indicator):
+    """
+    Average True Range with Wilder smoothing.
+
+    True range per bar:
+        TR = max(high - low, |high - prev_close|, |low - prev_close|)
+    The first bar has no previous close, so TR = high - low.
+    Smoothing is delegated to an EMA with alpha = 1 / period: its first value
+    is the SMA of the first `period` TRs, then Wilder's recursion applies
+        ATR = (ATR_prev * (period - 1) + TR) / period,
+    which is exactly the generic EMA recurrence with that alpha.
+
+    ATR is a multi-field indicator: it must be fed bar dicts containing
+    high/low/close. Feeding a scalar, or a bar missing any of these fields,
+    raises ValueError immediately — a close-only series cannot define TR.
+    """
+
+    def __init__(self, period=14):
+        super().__init__()
+        if period <= 0:
+            raise ValueError("ATR period must be positive")
+        self.period = period
+        # Wilder smoothing = generic EMA with alpha = 1/period (SMA seeded)
+        self._tr_ema = EMA(period, alpha=1.0 / period)
+        self._prev_close = None
+
+    def _feed_bar(self, bar):
+        if not isinstance(bar, dict):
+            raise ValueError("ATR requires a bar dict with high/low/close, got a scalar or empty input")
+        try:
+            high = bar['high']
+            low = bar['low']
+            close = bar['close']
+        except KeyError as exc:
+            raise ValueError(f"ATR bar is missing field: {exc.args[0]}") from exc
+        if high is None or low is None or close is None:
+            raise ValueError("ATR requires non-None high/low/close")
+
+        if self._prev_close is None:
+            tr = high - low
+        else:
+            tr = max(
+                high - low,
+                abs(high - self._prev_close),
+                abs(low - self._prev_close),
+            )
+        self._prev_close = close
+        return self._update(tr)
+
+    def _update(self, tr):
+        return self._tr_ema.feed(tr)
+
+    def value(self, accept_incomplete=False):
+        return self._tr_ema.value(accept_incomplete)
+
+    def reset(self):
+        self._tr_ema.reset()
+        self._prev_close = None
+
+
+# ---------------------------------------------------------------------------
+#  Bands - generic trading-band skeleton
+#
+# A trading band is a middle line plus/minus a scalar width:
+#       upper = mid + k * width
+#       lower = mid - k * width
+# Bands owns no band math beyond this combination: it forwards each normalized
+# bar unchanged to a mid indicator and a width indicator, then combines their
+# scalar outputs. Forwarding the full bar (instead of one extracted close) lets
+# width indicators consume other fields — ATR needs high/low/close.
+# The named classes below (BOLL/Keltner/STARC) are only default wirings.
+
+class Bands(Indicator):
+    """
+    Generic mid +/- k*width composition.
+
+    mid:    indicator returning the middle line (e.g. MA, EMA, LRL)
+    width:  indicator returning a non-negative scalar half-width
+            (e.g. Stdev, ATR)
+    k:      width multiplier
+    """
+
+    def __init__(self, mid, width, k=2.0):
+        super().__init__()
+        self.mid = mid
+        self.width = width
+        self.k = k
+
+    def _feed_bar(self, bar):
+        mid = self.mid.feed(bar)
+        width = self.width.feed(bar)
+        if mid is None or width is None:
+            return None
+        return self._bands(mid, width)
+
+    def _bands(self, mid, width):
+        return {
+            'upper': mid + self.k * width,
+            'mid': mid,
+            'lower': mid - self.k * width,
+        }
+
+    def value(self, accept_incomplete=False):
+        mid = self.mid.value(accept_incomplete)
+        width = self.width.value(accept_incomplete)
+        if mid is None or width is None:
+            return None
+        return self._bands(mid, width)
+
+    def reset(self):
+        self.mid.reset()
+        self.width.reset()
+
+
+# ---------------------------------------------------------------------------
+#  BOLL - Bollinger Bands: SMA middle + rolling Stdev width
+
+class BOLL(Bands):
+    """
+    Bollinger Bands: MA20 middle +/- 2 * Stdev20.
+
+    mid/width can be injected for close variants; by default fresh MA(20) and
+    Stdev(20) are built inside __init__, never as default argument values —
+    default objects are created once at definition time and would be shared by
+    every default BOLL instance. The default Stdev uses ddof=1 (N-1 sample
+    std); inject Stdev(20, ddof=0) for the classic N-population convention.
+    """
+
+    def __init__(self, mid=None, width=None, k=2.0, price_field='close'):
+        if mid is None:
+            mid = MA(20, price_field=price_field)
+        if width is None:
+            width = Stdev(20, ddof=1, price_field=price_field)
+        super().__init__(mid, width, k)
+
+
+# ---------------------------------------------------------------------------
+#  Keltner - EMA middle + ATR width
+
+class Keltner(Bands):
+    """
+    Keltner Channel: EMA middle +/- k * ATR.
+
+    A common modern convention is EMA(20), ATR(10), k=1.5 (Linda Raschke /
+    TradingView style); original Keltner variants use SMA and typical price.
+    """
+
+    def __init__(self, ema_period=20, atr_period=10, k=1.5):
+        super().__init__(EMA(ema_period), ATR(atr_period), k)
+
+
+# ---------------------------------------------------------------------------
+#  STARC - Stoller Average Range Channels: SMA middle + ATR width
+
+class STARC(Bands):
+    """
+    STARC Bands: SMA middle +/- k * ATR.
+
+    Similar to Keltner but keeps a simple moving average as the middle line.
+    Defaults: MA(20), ATR(10), k=2.
+    """
+
+    def __init__(self, period=20, atr_period=10, k=2.0):
+        super().__init__(MA(period), ATR(atr_period), k)
+
+
+# ---------------------------------------------------------------------------
+#  Envelope - fixed-percentage bands around a moving average
+
+class Envelope(Indicator):
+    """
+    Moving-average Envelope: fixed-percentage bands around a middle indicator.
+
+        upper = mid * (1 + pct)
+        lower = mid * (1 - pct)
+
+    Unlike BOLL/Keltner the width is a constant fraction of price and does not
+    adapt to volatility, so this is a standalone composed indicator rather
+    than a Bands preset. Defaults: MA(20), pct=0.025 (2.5%).
+    """
+
+    def __init__(self, period=20, pct=0.025, mid=None, price_field='close'):
+        super().__init__(price_field)
+        self.mid = mid if mid is not None else MA(period, price_field=price_field)
+        self.pct = pct
+
+    def _update(self, price):
+        mid = self.mid.feed(price)
+        if mid is None:
+            return None
+        return self._bands(mid)
+
+    def _bands(self, mid):
+        return {
+            'upper': mid * (1.0 + self.pct),
+            'mid': mid,
+            'lower': mid * (1.0 - self.pct),
+        }
+
+    def value(self, accept_incomplete=False):
+        mid = self.mid.value(accept_incomplete)
+        if mid is None:
+            return None
+        return self._bands(mid)
+
+    def reset(self):
+        self.mid.reset()
 
 
 # ---------------------------------------------------------------------------
@@ -436,6 +746,73 @@ class LRL(Indicator):
 
 
 # ---------------------------------------------------------------------------
+#  RegressionChannel - rolling linear regression channel
+#
+# The middle line is the LRL fit over the current window and the width is the
+# standard deviation of the prices' residuals versus that fitted line. It
+# composes LRL (regression coefficients and mid value) and only adds residual
+# dispersion, so the width measures deviation from the trend itself rather
+# than raw-price dispersion.
+
+class RegressionChannel(Indicator):
+    """
+    Rolling Linear Regression Channel.
+
+    period:       regression window length (also the residual sample size)
+    k:            residual-std multiplier, default 2.0
+    ddof:         1 = sample residual std with N-1 (default), 0 = population N
+    price_field:  price field to use, default 'close'
+
+    Returns dict: {'upper': ..., 'mid': ..., 'lower': ...}
+    """
+
+    def __init__(self, period=20, k=2.0, ddof=1, price_field='close'):
+        super().__init__(price_field)
+        if period <= 1:
+            raise ValueError("RegressionChannel period must be >= 2")
+        if ddof not in (0, 1):
+            raise ValueError("RegressionChannel ddof must be 0 or 1")
+        self.period = period
+        self.k = k
+        self.ddof = ddof
+        self.lrl = LRL(period, price_field)
+
+    def _update(self, price):
+        line = self.lrl.feed(price)
+        if line is None:
+            return None
+        return self._channel(line)
+
+    def _channel(self, line):
+        # LRL owns the current x=0..n-1 price window matching slope/intercept.
+        slope = line['slope']
+        intercept = line['intercept']
+        window = self.lrl._window
+        n = len(window)
+        rss = 0.0
+        for x, y in enumerate(window):
+            residual = y - (intercept + slope * x)
+            rss += residual * residual
+        denom = n - self.ddof
+        std = math.sqrt(rss / denom) if denom > 0 else 0.0
+        mid = line['value']
+        return {
+            'upper': mid + self.k * std,
+            'mid': mid,
+            'lower': mid - self.k * std,
+        }
+
+    def value(self, accept_incomplete=False):
+        line = self.lrl.value(accept_incomplete)
+        if line is None:
+            return None
+        return self._channel(line)
+
+    def reset(self):
+        self.lrl.reset()
+
+
+# ---------------------------------------------------------------------------
 #  ReturnStats - portfolio / series performance metrics
 
 class ReturnStats:
@@ -511,7 +888,10 @@ class ReturnStats:
             self._years[year].sell_count += sell
             return
 
-        daily_ret = (value / self._prev_value) - 1.0
+        if self._prev_value < 0.0001:
+            daily_ret = 0.0
+        else:
+            daily_ret = (value / self._prev_value) - 1.0
 
         # update full-period stats
         self._full.update(date, value, daily_ret, buy, sell)
@@ -601,7 +981,10 @@ class ReturnStats:
             self.sell_count += sell
             if value > self.peak:
                 self.peak = value
-            dd = 1.0 - value / self.peak
+            if self.peak < 0.0001:
+                dd = 0.0
+            else:
+                dd = 1.0 - value / self.peak
             if dd > self.max_dd:
                 self.max_dd = dd
 
@@ -958,6 +1341,77 @@ class StEvaluator:
         self._latest_prices.clear()
         self._code_rs.clear()
         self._rs.reset()
+
+
+# ---------------------------------------------------------------------------
+#  built-in unit tests: one hand-computed numerical expectation per class.
+#  Only correct-call math is checked. Run via: python3 zta.py
+
+def _unittest():
+    def near(a, b, tol=1e-5):
+        return math.isclose(a, b, rel_tol=tol, abs_tol=tol)
+
+    # Feed a full sequence and return the final value.
+    def feed(ind, values):
+        for value in values:
+            ind.feed(value)
+        return ind.value()
+
+    # want is a scalar or a dict of {key: expected}; only listed keys are checked.
+    def expect(name, got, want):
+        if isinstance(want, dict):
+            good = all(near(got[k], expected) for k, expected in want.items())
+        else:
+            good = near(got, want)
+        if not good:
+            raise AssertionError(f"{name}: got {got}, want {want}")
+
+    # Shared close series (20 bars): drives all close-only indicators.
+    closes = [
+        43.44, 42.67, 42.2, 42.31, 42.29, 42.21, 40.71, 42.55, 42.38, 42.95,
+        44.15, 45.05, 44.92, 44.5, 43.93, 44.46, 45.2, 44.57, 45.46, 44.95,
+    ]
+    # Shared OHLC series (10 bars) with gaps: TR sequence is
+    # 0.7, 0.7, 1.2, 0.7, 1.2, 0.8, 1.0, 0.9, 0.8, 0.9. Drives ATR channels.
+    bars = [
+        {"high": 10.5, "low": 9.8,  "close": 10.2},
+        {"high": 10.6, "low": 9.9,  "close": 10.0},
+        {"high": 11.2, "low": 10.1, "close": 11.0},
+        {"high": 11.1, "low": 10.4, "close": 10.5},
+        {"high": 10.8, "low": 9.6,  "close": 9.8},
+        {"high": 10.2, "low": 9.4,  "close": 10.0},
+        {"high": 10.9, "low": 9.9,  "close": 10.7},
+        {"high": 11.5, "low": 10.6, "close": 11.4},
+        {"high": 11.6, "low": 10.8, "close": 10.9},
+        {"high": 11.2, "low": 10.3, "close": 10.5},
+    ]
+
+    expect("MA", feed(MA(5), closes), 44.928)
+    expect("EMA", feed(EMA(5), closes), 44.89187)
+    expect("EMA alpha", feed(EMA(5, 1.0 / 5.0), closes), 44.58448)
+    expect("Stdev sample", feed(Stdev(5), closes), 0.41973)
+    expect("Stdev population", feed(Stdev(5, 0), closes), 0.37541)
+    expect("EWMStd sample", feed(EWMStd(5), closes), 0.58214)
+    expect("EWMStd population", feed(EWMStd(5, ddof=0), closes), 0.52068)
+    expect("ATR", feed(ATR(3), bars), 0.88643)
+    expect("BOLL", feed(BOLL(), closes), {
+        "mid": 43.545, "upper": 46.22265, "lower": 40.86735})
+    expect("Keltner", feed(Keltner(3, 3, 1.5), bars), {
+        "mid": 10.69766, "upper": 12.02731, "lower": 9.36800})
+    expect("STARC", feed(STARC(3, 3, 2.0), bars), {
+        "mid": 10.93333, "upper": 12.70620, "lower": 9.16046})
+    expect("Envelope", feed(Envelope(5, 0.1), closes), {
+        "mid": 44.928, "upper": 49.4208, "lower": 40.4352})
+
+    lrl = LRL(5)
+    line = feed(lrl, closes)  # OLS over the last 5 closes
+    expect("LRL", line, {"value": 45.176, "slope": 0.124, "intercept": 44.68})
+    expect("LRL extrapolate", lrl.extrapolate(1), 45.3)
+
+    expect("RegressionChannel", feed(RegressionChannel(5, 2), closes), {
+        "mid": 45.176, "upper": 45.91824, "lower": 44.43376})
+
+    print("zta _unittest OK: 15 checks")
 
 
 if __name__ == "__main__":
