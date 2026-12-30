@@ -1,4 +1,3 @@
-import tqdm as _tqdm
 import logging
 import os
 import concurrent.futures
@@ -60,6 +59,7 @@ def _quiet_tqdm():
     Temporarily forces disable=True on all new tqdm instances; restores
     the original __init__ on exit, so user code outside the block is unaffected.
     """
+    import tqdm as _tqdm
     orig_init = _tqdm.tqdm.__init__
 
     def _disabled_init(self, *args, **kwargs):
