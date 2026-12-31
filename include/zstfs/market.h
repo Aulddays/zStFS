@@ -21,6 +21,7 @@ class ActiveStore;
 class StagingStore;
 class VaultStore;
 class Markets;
+class SearchEngine;
 
 // DataFields determines which bar fields are meaningful on input and how they
 // are stored.
@@ -95,8 +96,9 @@ public:
 private:
 	friend class Markets;
 
-	Market(const std::string& name, const std::string &path,
-		const std::string &schedule, DataFields fields, Markets *markets);
+	Market(const std::string &name, const std::string &path,
+		const std::string &schedule, DataFields fields, Markets *markets,
+		const std::string &search_profile);
 
 	std::string name_;
 	std::string path_;
@@ -111,6 +113,25 @@ private:
 	Status status_;
 
 	Status initialize_storage();
+};
+
+// SearchResult is one ranked symbol hit returned by Symbols::search.
+struct SearchResult
+{
+	SymbolId symbol_id;
+	std::string code;
+	SymbolState state;
+	int score;
+
+	// Ranking order: higher score first; ties break by code then id ascending.
+	bool operator<(const SearchResult &other) const
+	{
+		if (score != other.score)
+			return score > other.score;
+		if (code != other.code)
+			return code < other.code;
+		return symbol_id < other.symbol_id;
+	}
 };
 
 // Symbols owns all Symbol records for one Market, including the stable ID map
@@ -129,6 +150,7 @@ private:
 class Symbols {
 public:
 	Symbols();
+	~Symbols();
 
 	// upsert inserts or updates one symbol keyed by symbol.code. Returns the
 	// resolved SymbolId via out_id when provided. Returns Ok but sets
@@ -136,11 +158,20 @@ public:
 	Status upsert(const Symbol& symbol, SymbolId* out_id, bool* updated);
 	// add inserts a new symbol. Prefer upsert for idempotent ingestion.
 	Status add(const Symbol& symbol, SymbolId* out_id);
-	Status get(SymbolId id, Symbol* out) const;
-	Status find(const std::string& code, Symbol* out) const;
-	Status find(const std::string& code,
-	            const std::string& date,
-	            Symbol* out) const;
+	Status get(SymbolId id, Symbol *out) const;
+	// Exact lookup by current/primary code, and by code/alias active on date.
+	Status get(const std::string &code, Symbol *out) const;
+	Status get(const std::string &code, const std::string &date,
+		Symbol *out) const;
+
+	// Fuzzy prefix search over this market's configured search fields.
+	// query is UTF-8 text and ASCII matching is case-insensitive; callers do
+	// not need to normalize case. An empty/whitespace-only query returns Ok
+	// with an empty vector. limit==0 selects the default (20); values above
+	// 100 are clamped to 100. Returns NotImplemented when search is disabled.
+	Status search(const std::string &query,
+		std::vector<SearchResult> *out,
+		size_t limit = 20) const;
 	// update replaces an existing symbol by id. Prefer upsert for idempotent
 	// ingestion; update is useful when the caller already holds a SymbolId.
 	Status update(SymbolId id, const Symbol& symbol);
@@ -159,6 +190,10 @@ public:
 
 private:
 	friend class Market;
+
+	// Builds the search engine and its inverted index once persistence has
+	// loaded the stored symbols. Called only by Market construction.
+	Status enable_search(const std::string &profile);
 
 	Status configure_persistence(const std::string& file_path,
 	                             bool* created);
@@ -191,6 +226,12 @@ private:
 	std::map<SymbolId, Symbol> saved_by_id_;
 	std::map<std::string, SymbolId> saved_by_code_;
 	SymbolId saved_next_id_;
+
+	// NULL when the market did not configure a search profile.
+	std::unique_ptr<SearchEngine> search_;
+	// Changed ids accumulated inside one batch; the index is updated once at
+	// successful commit using saved_by_id_ as the pre-batch old state.
+	std::vector<SymbolId> batch_search_dirty_;
 };
 
 // Actions owns the dated corporate-action records for one Market. Its records
@@ -287,11 +328,14 @@ struct MarketDef {
 	std::string name;
 	std::string schedule;
 	DataFields fields;
+	// search is the optional fuzzy-search profile ("CNA"); empty disables it.
+	std::string search;
 
 	MarketDef() : fields(DataFields::OHLCV) {}
-	MarketDef(const std::string& n, const std::string& s,
-	          DataFields f = DataFields::OHLCV)
-		: name(n), schedule(s), fields(f) {}
+	MarketDef(const std::string &n, const std::string &s,
+		DataFields f = DataFields::OHLCV,
+		const std::string &search_profile = "")
+		: name(n), schedule(s), fields(f), search(search_profile) {}
 };
 
 // LoadMarketsConfig parses the "markets" group from a libconfig-format config

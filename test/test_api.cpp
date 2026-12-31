@@ -132,21 +132,21 @@ int main() {
 
 	symbol.code = "TEST2";
 	ExpectOk(market.symbols().update(symbol_id, symbol));
-	ExpectOk(market.symbols().find("TEST", &symbol));
+	ExpectOk(market.symbols().get("TEST", &symbol));
 	assert(symbol.id == symbol_id);
-	ExpectOk(market.symbols().find("TEST2", &symbol));
+	ExpectOk(market.symbols().get("TEST2", &symbol));
 	ExpectOk(market.symbols().get(symbol_id, &symbol));
 	assert(symbol.aliases.size() == 1);
 	assert(symbol.aliases[0].code == "TEST");
-	ExpectOk(market.symbols().find("TEST", "20260803", &symbol));
+	ExpectOk(market.symbols().get("TEST", "20260803", &symbol));
 
 	zstfs::Markets restored_markets(root_path, defs);
 	ExpectOk(restored_markets.status());
 	zstfs::Market* restored_market = NULL;
 	ExpectOk(restored_markets.get("test-market", &restored_market));
-	ExpectOk(restored_market->symbols().find("TEST", &symbol));
+	ExpectOk(restored_market->symbols().get("TEST", &symbol));
 	assert(symbol.id == symbol_id);
-	ExpectOk(restored_market->symbols().find("TEST2", &symbol));
+	ExpectOk(restored_market->symbols().get("TEST2", &symbol));
 	assert(symbol.name == "Example Security");
 
 	zstfs::Action action = {};

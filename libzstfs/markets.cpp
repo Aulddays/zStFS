@@ -9,6 +9,7 @@
 #include "zstfs/market.h"
 
 #include "calendar.h"
+#include "search.h"
 
 #include <cerrno>
 #include <cctype>
@@ -16,6 +17,7 @@
 #include <sys/types.h>
 
 #include "libconfig.h"
+#include <zstfs/pe_log.h>
 
 namespace zstfs {
 
@@ -96,6 +98,20 @@ Status LoadMarketsConfig(const std::string& config_path,
 					"' has invalid fields (must be 'ohlcv' or 'cv')");
 			}
 		}
+		const char *search_profile = NULL;
+		if (config_setting_lookup_string(market, "search", &search_profile) &&
+			search_profile != NULL && *search_profile != '\0')
+		{
+			std::vector<std::string> search_fields;
+			if (!SearchEngine::FieldsForProfile(search_profile, &search_fields))
+			{
+				PELOG_ERROR_RETURN((PLV_ERROR, "Config (%s): Unsupported search profile '%s'",
+					name, search_profile),
+					Status::Error(ErrorCode::InvalidArgument,
+					std::string("config: '") + name + "' unsupported search profile '" + search_profile));
+			}
+			def.search = search_profile;
+		}
 		defs.push_back(def);
 	}
 	out_markets->swap(defs);
@@ -158,7 +174,8 @@ Status Markets::initialize(const std::vector<MarketDef> &markets)
 				"duplicate market name: " + def.name);
 		}
 		const std::string market_path = root_path_ + "/markets/" + def.name;
-		std::unique_ptr<Market> market(new Market(def.name, market_path, def.schedule, def.fields, this));
+		std::unique_ptr<Market> market(new Market(def.name, market_path,
+			def.schedule, def.fields, this, def.search));
 		if (!market->status().ok()) {
 			return market->status();
 		}

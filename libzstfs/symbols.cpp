@@ -6,9 +6,11 @@
 
 #include "zstfs/market.h"
 
+#include "search.h"
 #include "serialization.h"
 #include <zstfs/pe_log.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdio>
 #include <fstream>
@@ -112,6 +114,10 @@ Symbols::Symbols()
 	: next_id_(kInvalidSymbolId + 1), status_(Status::Ok()),
 	  in_batch_(false), batch_dirty_(false) {
 }
+
+// Defined in this TU where search.h makes SearchEngine complete; the default
+// destructor needs the complete type for unique_ptr<SearchEngine>.
+Symbols::~Symbols() = default;
 
 // Persistence is configured before a Market exposes its Symbols collection.
 // A new empty file is created immediately so Market can include it in its
@@ -261,6 +267,13 @@ Status Symbols::upsert(const Symbol& symbol, SymbolId* out_id, bool* updated) {
 		return Status::Error(ErrorCode::Conflict,
 		                     "symbol identifier space is exhausted");
 	}
+	// Snapshot the old record for the inverted-index diff before apply_upsert
+	// mutates it. self_id stays kInvalidSymbolId on the insert path.
+	Symbol old_symbol;
+	bool had_old = (self_id != kInvalidSymbolId);
+	if (had_old)
+		old_symbol = by_id_[self_id];
+
 	// apply_upsert mutates memory immediately so reads inside the batch see the
 	// new state. flush_if_dirty decides whether to persist now or at commit.
 	bool changed = apply_upsert(symbol, out_id);
@@ -274,6 +287,28 @@ Status Symbols::upsert(const Symbol& symbol, SymbolId* out_id, bool* updated) {
 		// where persist failure also leaves candidate state partially applied;
 		// the caller should treat the object as unusable (status_ is set).
 		return flushed;
+	}
+	if (search_.get() != NULL)
+	{
+		SymbolId changed_id = self_id;
+		if (changed_id == kInvalidSymbolId && out_id != NULL)
+			changed_id = *out_id;
+		if (changed_id == kInvalidSymbolId)
+		{
+			std::map<std::string, SymbolId>::const_iterator inserted =
+				by_code_.find(symbol.code);
+			if (inserted != by_code_.end())
+				changed_id = inserted->second;
+		}
+		if (in_batch_)
+		{
+			// Defer index work to commit; the id may repeat across batch ops.
+			batch_search_dirty_.push_back(changed_id);
+		}
+		else if (changed_id != kInvalidSymbolId)
+		{
+			search_->UpdateData(had_old ? &old_symbol : NULL, by_id_[changed_id]);
+		}
 	}
 	if (updated != NULL) {
 		*updated = true;
@@ -311,7 +346,8 @@ Status Symbols::get(SymbolId id, Symbol* out) const {
 	return Status::Ok();
 }
 
-Status Symbols::find(const std::string& code, Symbol* out) const {
+Status Symbols::get(const std::string &code, Symbol *out) const
+{
 	if (out == NULL) {
 		return Status::Error(ErrorCode::InvalidArgument, "out is required");
 	}
@@ -322,9 +358,8 @@ Status Symbols::find(const std::string& code, Symbol* out) const {
 	return get(index->second, out);
 }
 
-Status Symbols::find(const std::string& code,
-                     const std::string& date_value,
-                     Symbol* out) const {
+Status Symbols::get(const std::string &code, const std::string &date_value, Symbol *out) const
+{
 	if (out == NULL || date_value.empty()) {
 		return Status::Error(ErrorCode::InvalidArgument,
 		                     "date and output are required");
@@ -352,11 +387,40 @@ Status Symbols::find(const std::string& code,
 	return Status::Error(ErrorCode::NotFound, "symbol alias was not active");
 }
 
+Status Symbols::enable_search(const std::string &profile)
+{
+	std::vector<std::string> fields;
+	if (!SearchEngine::FieldsForProfile(profile, &fields))
+	{
+		PELOG_ERROR_RETURN((PLV_ERROR, "Unsupported search profile '%s'", profile.c_str()),
+			Status::Error(ErrorCode::InvalidArgument, std::string("unknown search profile: ") + profile));
+	}
+	search_.reset(new SearchEngine(fields));
+	search_->Build(by_id_);
+	return Status::Ok();
+}
+
+Status Symbols::search(const std::string &query, std::vector<SearchResult> *out, size_t limit) const
+{
+	if (out == NULL)
+		return Status::Error(ErrorCode::InvalidArgument, "out is required");
+	out->clear();
+	if (search_.get() == NULL)
+	{
+		PELOG_ERROR_RETURN((PLV_ERROR, "Search is not configured"),
+			Status::Error(ErrorCode::NotImplemented, "search is not configured for this market"));
+	}
+	return search_->Search(query, by_id_, out, limit);
+}
+
 Status Symbols::update(SymbolId id, const Symbol& symbol) {
 	std::map<SymbolId, Symbol>::iterator found = by_id_.find(id);
 	if (found == by_id_.end()) {
 		return Status::Error(ErrorCode::NotFound, "symbol was not found");
 	}
+	// Pre-change record for the inverted-index diff (valid only when the
+	// update actually changes fields; equal input returns before mutation).
+	Symbol old_symbol = found->second;
 	// Update is keyed by id, not by code, so we validate against a candidate
 	// index that has all of this symbol's current codes removed first.
 	std::map<std::string, SymbolId> candidate_codes = by_code_;
@@ -411,7 +475,17 @@ Status Symbols::update(SymbolId id, const Symbol& symbol) {
 	     alias != compare.aliases.end(); ++alias) {
 		by_code_[alias->code] = id;
 	}
-	return flush_if_dirty(by_id_, by_code_, next_id_);
+	Status flushed = flush_if_dirty(by_id_, by_code_, next_id_);
+	if (!flushed.ok() && !in_batch_)
+		return flushed;
+	if (search_.get() != NULL)
+	{
+		if (in_batch_)
+			batch_search_dirty_.push_back(id);
+		else
+			search_->UpdateData(&old_symbol, found->second);
+	}
+	return flushed;
 }
 
 Status Symbols::remove(SymbolId id) {
@@ -451,6 +525,7 @@ Status Symbols::begin_batch() {
 	saved_by_id_ = by_id_;
 	saved_by_code_ = by_code_;
 	saved_next_id_ = next_id_;
+	batch_search_dirty_.clear();
 	in_batch_ = true;
 	batch_dirty_ = false;
 	return Status::Ok();
@@ -473,6 +548,27 @@ Status Symbols::commit_batch(bool* changed) {
 			// mutated candidate; saved_by_id_ still holds the last good snapshot.
 			return result;
 		}
+	}
+	// Persist succeeded: update all diffs for SearchEngine. Old
+	if (search_.get() != NULL && !batch_search_dirty_.empty())
+	{
+		std::sort(batch_search_dirty_.begin(), batch_search_dirty_.end());
+		batch_search_dirty_.erase(
+			std::unique(batch_search_dirty_.begin(), batch_search_dirty_.end()),
+			batch_search_dirty_.end());
+		for (size_t i = 0; i < batch_search_dirty_.size(); ++i)
+		{
+			SymbolId changed_id = batch_search_dirty_[i];
+			std::map<SymbolId, Symbol>::const_iterator old_it = saved_by_id_.find(changed_id);
+			std::map<SymbolId, Symbol>::const_iterator new_it = by_id_.find(changed_id);
+			if (new_it == by_id_.end())
+				continue;  // defensive: no hard-delete path exists
+			if (old_it == saved_by_id_.end())
+				search_->UpdateData(NULL, new_it->second);
+			else
+				search_->UpdateData(&old_it->second, new_it->second);
+		}
+		batch_search_dirty_.clear();
 	}
 	in_batch_ = false;
 	batch_dirty_ = false;
@@ -497,6 +593,7 @@ Status Symbols::abort_batch() {
 	saved_by_id_.clear();
 	saved_by_code_.clear();
 	saved_next_id_ = kInvalidSymbolId;
+	batch_search_dirty_.clear();
 	in_batch_ = false;
 	batch_dirty_ = false;
 	return Status::Ok();

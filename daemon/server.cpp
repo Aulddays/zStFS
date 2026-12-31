@@ -301,7 +301,7 @@ zstfs::Status ResolveSymbolId(zstfs::Market *market,
 	if (!code.empty())
 	{
 		zstfs::Symbol symbol = {};
-		zstfs::Status s = market->symbols().find(code, &symbol);
+		zstfs::Status s = market->symbols().get(code, &symbol);
 		if (!s.ok()) return s;
 		*out = symbol.id;
 		return zstfs::Status::Ok();
@@ -639,7 +639,7 @@ HttpResponse HandleRequest(zstfs::Markets *markets, const DaemonConfig &config,
 	if (parts.size() == 5 && parts[3] == "symbols" && request.method == "GET") {
 		const std::string& code = parts[4];
 		zstfs::Symbol symbol = {};
-		status = market->symbols().find(code, &symbol);
+		status = market->symbols().get(code, &symbol);
 		request.timer.mark("proc");
 		if (!status.ok()) return ErrorResponse(StatusCode(status), status.message());
 		JsonOut out(512);
@@ -736,7 +736,7 @@ HttpResponse HandleRequest(zstfs::Markets *markets, const DaemonConfig &config,
 	if (parts.size() == 5 && parts[3] == "symbols" && request.method == "DELETE") {
 		const std::string& code = parts[4];
 		zstfs::Symbol symbol = {};
-		status = market->symbols().find(code, &symbol);
+		status = market->symbols().get(code, &symbol);
 		if (!status.ok()) return ErrorResponse(StatusCode(status), status.message());
 		status = market->symbols().remove(symbol.id);
 		request.timer.mark("proc");

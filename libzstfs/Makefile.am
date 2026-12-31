@@ -11,6 +11,8 @@ libzstfs_a_SOURCES = \
 	history.cpp \
 	market.cpp \
 	markets.cpp \
+	pinyin.cpp \
+	search.cpp \
 	codec.cpp pe_log.cpp
 
 nobase_include_HEADERS = \

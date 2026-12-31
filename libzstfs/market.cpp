@@ -29,7 +29,8 @@ namespace {
 }  // namespace
 
 Market::Market(const std::string &name, const std::string &path,
-	const std::string &schedule, DataFields fields, Markets *markets)
+	const std::string &schedule, DataFields fields, Markets *markets,
+	const std::string &search_profile)
 	: name_(name), path_(path), schedule_(schedule), fields_(fields),
 		markets_(markets), calendar_(new Calendar(schedule)),
 		symbols_(new Symbols()), actions_(), status_(Status::Ok())
@@ -38,6 +39,9 @@ Market::Market(const std::string &name, const std::string &path,
 	status_ = initialize_storage();
 	if (status_.ok())
 		status_ = symbols_->configure_persistence(path_ + "/symbols.bin", &symbols_created);
+	// Init the in-memory search index only after symbols.bin has loaded.
+	if (status_.ok() && !search_profile.empty())
+		status_ = symbols_->enable_search(search_profile);
 	if (status_.ok())
 	{
 		actions_.reset(new Actions(path_ + "/actions.bin", markets->igniter()));

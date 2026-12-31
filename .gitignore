@@ -27,11 +27,8 @@ test-driver
 *.Tpo
 .deps/
 .dirstamp
-test/test_api
-test/test_calendar
-test/test_active
-test/test_codec
-test/test_price_tick
+test/test_*
+!test/test_*.cpp
 test/*.trs
 testrun/
 daemon/zstfsd

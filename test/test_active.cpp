@@ -967,10 +967,10 @@ void TestSymbolUpsertAndBatch() {
 
 		// Verify both changes are visible
 		zstfs::Symbol f3 = {};
-		ExpectOk(syms.find("000003", &f3));
+		ExpectOk(syms.get("000003", &f3));
 		assert(f3.name == "New Stock");
 		zstfs::Symbol f1 = {};
-		ExpectOk(syms.find("000001", &f1));
+		ExpectOk(syms.get("000001", &f1));
 		assert(f1.name == "PAB");
 
 		// --- Batch abort rolls back in-memory state ---
@@ -987,12 +987,12 @@ void TestSymbolUpsertAndBatch() {
 		ExpectOk(syms.upsert(s4, NULL, NULL));
 		// Visible inside the batch
 		zstfs::Symbol f4 = {};
-		ExpectOk(syms.find("000004", &f4));
+		ExpectOk(syms.get("000004", &f4));
 		assert(f4.name == "To Be Aborted");
 
 		ExpectOk(syms.abort_batch());
 		// No longer visible after abort
-		assert(syms.find("000004", &f4).code() == zstfs::ErrorCode::NotFound);
+		assert(syms.get("000004", &f4).code() == zstfs::ErrorCode::NotFound);
 		std::vector<zstfs::Symbol> list_after;
 		ExpectOk(syms.list(&list_after));
 		assert(list_after.size() == count_before);
@@ -1014,16 +1014,16 @@ void TestSymbolUpsertAndBatch() {
 		MarketFixture fixture(path, "sym-test", "CNA");
 		zstfs::Symbols& syms = fixture.market().symbols();
 		zstfs::Symbol f1 = {};
-		ExpectOk(syms.find("000001", &f1));
+		ExpectOk(syms.get("000001", &f1));
 		assert(f1.name == "PAB");
 		zstfs::Symbol f3 = {};
-		ExpectOk(syms.find("000003", &f3));
+		ExpectOk(syms.get("000003", &f3));
 		assert(f3.name == "New Stock");
 		zstfs::Symbol f2 = {};
-		ExpectOk(syms.find("000002", &f2));
+		ExpectOk(syms.get("000002", &f2));
 		assert(f2.state == zstfs::SymbolState::Retired);
 		// Aborted symbol was never persisted
-		assert(syms.find("000004", &f2).code() == zstfs::ErrorCode::NotFound);
+		assert(syms.get("000004", &f2).code() == zstfs::ErrorCode::NotFound);
 	}
 	RemoveTestDirectory(path);
 }
