@@ -546,6 +546,26 @@ static void AppendSymbolJson(JsonOut &out, const zstfs::Symbol &symbol)
 	out.put("]}");
 }
 
+// Append search hits as a JSON symbol array in ranking order. The wire shape is
+// identical to GET .../symbols; SearchResult only supplies the ordered ids.
+static void AppendSearchSymbols(JsonOut &out, zstfs::Market *market,
+	const std::vector<zstfs::SearchResult> &hits)
+{
+	out.put_char('[');
+	bool first = true;
+	for (size_t i = 0; i < hits.size(); ++i)
+	{
+		zstfs::Symbol symbol = {};
+		if (!market->symbols().get(hits[i].symbol_id, &symbol).ok())
+			continue;
+		if (!first)
+			out.put_char(',');
+		first = false;
+		AppendSymbolJson(out, symbol);
+	}
+	out.put_char(']');
+}
+
 static void AppendBarJson(JsonOut &out, const zstfs::Bar &bar, int price_precision)
 {
 	out.printf("{\"symbol_id\":%u,\"frequency\":", bar.symbol_id);
@@ -610,12 +630,77 @@ HttpResponse HandleRequest(zstfs::Markets *markets, const DaemonConfig &config,
 		return OkJson(out.str());
 	}
 
+	// GET /v1/search?query=...
+	// Fan out to every market configured with a search profile; the response is
+	// a market-name -> symbol-array dict, each array shaped like .../symbols.
+	if (parts.size() == 2 && parts[0] == "v1" && parts[1] == "search")
+	{
+		if (request.method != "GET")
+			return LoggedError(405, "method not allowed");
+		const std::map<std::string, std::string> query = Query(request.target);
+		std::string query_text;
+		std::map<std::string, std::string>::const_iterator query_it = query.find("query");
+		if (query_it != query.end())
+			query_text = query_it->second;
+		JsonOut out(128);
+		out.put_char('{');
+		bool first_market = true;
+		for (size_t i = 0; i < config.markets.size(); ++i)
+		{
+			const zstfs::MarketDef &def = config.markets[i];
+			if (def.search.empty())
+				continue;
+			zstfs::Market *search_market = NULL;
+			if (!markets->get(def.name, &search_market).ok())
+				continue;
+			std::vector<zstfs::SearchResult> hits;
+			zstfs::Status search_status = search_market->symbols().search(query_text, &hits);
+			if (!search_status.ok())
+			{
+				request.timer.mark("proc");
+				return StatusError(search_status);
+			}
+			if (!first_market)
+				out.put_char(',');
+			first_market = false;
+			out.put_str(def.name);
+			out.put_char(':');
+			AppendSearchSymbols(out, search_market, hits);
+		}
+		out.put_char('}');
+		request.timer.mark("proc");
+		return OkJson(out.str());
+	}
+
 	if (parts.size() < 3 || parts[0] != "v1" || parts[1] != "markets") {
 		return LoggedError(404, "endpoint not found");
 	}
 	zstfs::Market* market = NULL;
 	zstfs::Status status = markets->get(parts[2], &market);
 	if (!status.ok()) return ErrorResponse(StatusCode(status), status.message());
+
+	// GET /v1/markets/<market>/search?query=...
+	// Same body shape as GET .../symbols; hits are serialized in search order.
+	if (parts.size() == 4 && parts[3] == "search")
+	{
+		if (request.method != "GET")
+			return LoggedError(405, "method not allowed");
+		const std::map<std::string, std::string> query = Query(request.target);
+		std::string query_text;
+		std::map<std::string, std::string>::const_iterator query_it = query.find("query");
+		if (query_it != query.end())
+			query_text = query_it->second;
+		std::vector<zstfs::SearchResult> hits;
+		status = market->symbols().search(query_text, &hits);
+		request.timer.mark("proc");
+		if (!status.ok())
+			return StatusError(status);
+		JsonOut out(hits.size() * 300 + 16);
+		out.put("{\"symbols\":");
+		AppendSearchSymbols(out, market, hits);
+		out.put_char('}');
+		return OkJson(out.str());
+	}
 
 	// GET /v1/markets/<market>/symbols
 	if (parts.size() == 4 && parts[3] == "symbols" && request.method == "GET") {
