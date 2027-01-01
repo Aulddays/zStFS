@@ -38,7 +38,7 @@ public:
 		std::vector<SearchResult> *out, size_t limit) const;
 
 	// Maps a configured profile name to ordered field names
-	// (code, name). Returns false for an unknown profile.
+	// (name, code). Returns false for an unknown profile.
 	static bool FieldsForProfile(const std::string &profile, std::vector<std::string> *fields);
 
 private:

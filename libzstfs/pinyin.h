@@ -2,7 +2,7 @@
 #define PINYIN_H
 
 // Query the toneless pinyin for HanZi character,
-// supporting 7909 most commonly used Hanzi in Unicode BMP (code points below U+FFFF)
+// supporting 7914 Hanzi in Unicode BMP (code points below U+FFFF)
 //
 // The returned pointer addresses static storage and remains valid for the
 // lifetime of the program. Readings are NUL-separated. Each reading has its own

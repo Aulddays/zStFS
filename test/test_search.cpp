@@ -198,7 +198,7 @@ int main()
 
 	const char *happy_queries[] = {
 		"k", "l", "y", "ku", "kl", "ky", "kuaile", "kul", "kuay",
-		"lekuai", "lk", "快乐", "乐快", "yu快"
+		"lekuai", "快乐", "yu快"
 	};
 	for (size_t i = 0; i < sizeof(happy_queries) / sizeof(happy_queries[0]);
 	++i)
@@ -206,6 +206,10 @@ int main()
 		assert(ContainsCode(Search(cn, happy_queries[i]), "T001"));
 	}
 	assert(!ContainsCode(Search(cn, "uaile"), "T001"));
+	// These start at 乐 (segment 1), then jump backward to 快 (segment 0);
+	// with no A or forward-adjacent +3 transition the whole match is rejected.
+	assert(!ContainsCode(Search(cn, "lk"), "T001"));
+	assert(!ContainsCode(Search(cn, "乐快"), "T001"));
 
 	assert(ContainsCode(Search(cn, "a"), "EABC1"));
 	assert(ContainsCode(Search(cn, "ab"), "EABC1"));
@@ -223,31 +227,94 @@ int main()
 	assert(ContainsCode(Search(cn, "a0"), "AA00"));
 	assert(ContainsCode(Search(cn, "ac"), "ab cd"));
 
+	// Full-width ASCII is folded before segmentation on both query and fields.
+	Put(cn, "FW01", "ＡＢＣ");
+	assert(ContainsCode(Search(cn, "abc"), "FW01"));
+	assert(ContainsCode(Search(cn, u8"ＡＢＣ"), "FW01"));
+	assert(ContainsCode(Search(cn, u8"ａｂｃ"), "FW01"));
+
 	// ------------------------------------------------------------------
 	// Exact DP scores for each scoring rule.
 	// ------------------------------------------------------------------
-	// Field-position bonus pair under query "a": code "aa" hits field 0
-	// (bonus +1) for 6; code "qq" with name "aa" hits field 1 (bonus 0)
-	// for 5.
+	// Profile field order is name (bonus +1) then code (bonus 0). Thus code
+	// heads score 4, while code "qq" with name "aa" scores 5.
 	results = Search(cn, "a", 100);
-	assert(FindCode(results, "ab")->score == 6);  // +5 head, code bonus +1
-	assert(FindCode(results, "aa")->score == 6);
-	assert(FindCode(results, "qq")->score == 5);  // name field, bonus 0
+	assert(FindCode(results, "ab")->score == 4);  // code field, bonus 0
+	assert(FindCode(results, "aa")->score == 4);
+	assert(FindCode(results, "qq")->score == 5);  // name field, bonus +1
 
 	results = Search(cn, "ab");
-	assert(FindCode(results, "ab")->score == 9);  // 5+1 init, +2, +1 complete
+	assert(FindCode(results, "ab")->score == 7);  // 4 init, +2, +1 complete
+
+	Put(cn, "abc", "zz");
+	results = Search(cn, "abc", 100);
+	assert(FindCode(results, "abc")->score == 10);  // A chain: +2, then +2+1+1
 
 	results = Search(cn, "ac");
-	assert(FindCode(results, "ab cd")->score == 9); // +5/+1 then +3 adjacent
+	assert(FindCode(results, "ab cd")->score == 7); // +4 then +3 adjacent
 
-	results = Search(cn, "ae");
-	assert(FindCode(results, "ab cd ef")->score == 7); // +5/+1 then +1 jump
+	// A then adjacent B form a two-transition continuous chain; the second
+	// continuous transition gets one chain bonus point.
+	results = Search(cn, "abc", 100);
+	assert(FindCode(results, "ab cd")->score == 11);
+
+	// "ae" alone is rejected: a -> e is a non-adjacent jump with no continuous
+	// pair. "abe" first uses A inside "ab", then exercises the +1 segment jump.
+	assert(!ContainsCode(Search(cn, "ae"), "ab cd ef"));
+	results = Search(cn, "abe");
+	assert(FindCode(results, "ab cd ef")->score == 8); // 4+3 A, then +1 jump
 
 	results = Search(cn, "ab");
-	assert(FindCode(results, "ax by aa")->score == 9); // max of two paths
+	assert(FindCode(results, "ax by aa")->score == 7); // max of two paths
 
 	results = Search(cn, "快乐");
 	assert(FindCode(results, "T001")->score == 10);
+
+	// One field+segment can be entered through a head only once per path.
+	// Repeated query chars therefore cannot restart the same "a" head, while
+	// a real code/name run "aa" still consumes the second char via A.
+	Put(cn, "REP1", "abc");
+	results = Search(cn, "aa", 100);
+	assert(!ContainsCode(results, "REP1"));
+	assert(FindCode(results, "aa")->score == 7);
+
+	// Different pinyin readings of one HanZi are synonyms in one segment and
+	// cannot be combined in one path. Numeric codes keep the code field out
+	// of this regression.
+	Put(cn, "900001", "广发优选配置FOF");
+	Put(cn, "900002", "新安股份");
+	results = Search(cn, "xagf", 100);
+	assert(!ContainsCode(results, "900001"));
+	// Three adjacent-segment transitions add chain bonuses 0, +1 and +2.
+	assert(FindCode(results, "900002")->score == 17);
+
+	// 广's synonym ids are 0=广, 1=guang, 2=an. The extra polyphonic reading
+	// loses one point on a first-segment head and on an adjacent-segment head.
+	Put(cn, "900003", "广");
+	Put(cn, "900004", "新广");
+	results = Search(cn, "a", 100);
+	assert(FindCode(results, "900003")->score == 4);  // name bonus +1, +4 -> +3
+	results = Search(cn, "xa", 100);
+	assert(FindCode(results, "900004")->score == 7);  // bonus +1, +4 then +3 -> +2
+
+	// A cross-field restart alone has no continuous pair, so it is rejected.
+	Put(cn, "AX1", "广");
+	results = Search(cn, "aa", 100);
+	assert(!ContainsCode(results, "AX1"));
+
+	// After an A pair in code, crossing into name's segment-0 head is an
+	// ordinary +1 restart; the polyphonic -1 does not apply to that +1.
+	Put(cn, "AB1", "广");
+	results = Search(cn, "aba", 100);
+	assert(FindCode(results, "AB1")->score == 8);  // code 7, cross-field +1
+
+	// A later query char jumping back to the first segment gets +2, not the
+	// query-initial +4. Thus the forward "lof" run beats "long" + backward f.
+	Put(cn, "RANK1", "福龙马");
+	Put(cn, "RANK2", "房地产LOF");
+	results = Search(cn, "lof", 100);
+	assert(FindCode(results, "RANK1")->score == 6);
+	assert(FindCode(results, "RANK2")->score == 8);
 
 	// Result ordering: score desc, then code asc.
 	results = Search(cn, "a", 100);

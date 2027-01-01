@@ -1120,34 +1120,47 @@ public:
 	}
 
 private:
-	void read_headers_done(const asio::error_code& error) {
-		if (error) return;
+	void read_headers_done(const asio::error_code &error)
+	{
+		if (error)
+			return;
 		std::istream input(&buffer_);
 		std::string line;
-		if (!std::getline(input, line) || line.size() < 2) return fail(400, "invalid request line");
-		if (line[line.size() - 1] == '\r') line.erase(line.size() - 1);
+		if (!std::getline(input, line) || line.size() < 2)
+			PELOG_ERROR_RETURN((PLV_ERROR, "Invalid request line\n"), fail(400, "invalid request line"));
+		if (line[line.size() - 1] == '\r')
+			line.erase(line.size() - 1);
 		std::istringstream first(line);
 		std::string version;
-		if (!(first >> request_method_ >> request_target_ >> version) || version != "HTTP/1.1") return fail(400, "HTTP/1.1 required");
+		if (!(first >> request_method_ >> request_target_ >> version) || version.compare(0, 4, "HTTP") != 0)
+			PELOG_ERROR_RETURN((PLV_ERROR, "Invalid HTTP version %s\n", version.c_str()), fail(400, "invalid HTTP version"));
 		size_t content_length = 0;
-		while (std::getline(input, line) && line != "\r") {
-			if (!line.empty() && line[line.size() - 1] == '\r') line.erase(line.size() - 1);
+		while (std::getline(input, line) && line != "\r")
+		{
+			if (!line.empty() && line[line.size() - 1] == '\r')
+				line.erase(line.size() - 1);
 			const size_t colon = line.find(':');
-			if (colon == std::string::npos) return fail(400, "invalid header");
+			if (colon == std::string::npos)
+				PELOG_ERROR_RETURN((PLV_ERROR, "Invalid header\n"), fail(400, "invalid header"));
 			std::string name = line.substr(0, colon);
 			std::string value = line.substr(colon + 1);
 			std::transform(name.begin(), name.end(), name.begin(), ::tolower);
-			while (!value.empty() && (value[0] == ' ' || value[0] == '\t')) value.erase(0, 1);
-			if (name == "content-length") {
-				char* end = NULL;
+			while (!value.empty() && (value[0] == ' ' || value[0] == '\t'))
+				value.erase(0, 1);
+			if (name == "content-length")
+			{
+				char *end = NULL;
 				unsigned long length = std::strtoul(value.c_str(), &end, 10);
-				if (end == value.c_str() || *end != '\0' || length > 16 * 1024 * 1024UL) return fail(413, "request body too large");
+				if (end == value.c_str() || *end != '\0' || length > 16 * 1024 * 1024UL)
+					PELOG_ERROR_RETURN((PLV_ERROR, "Invalid content-length %s\n", value.c_str()), fail(413, "request body too large"));
 				content_length = static_cast<size_t>(length);
 			}
 		}
 		request_body_.assign(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
-		if (request_body_.size() > content_length) request_body_.resize(content_length);
-		if (request_body_.size() == content_length) return submit();
+		if (request_body_.size() > content_length)
+			request_body_.resize(content_length);
+		if (request_body_.size() == content_length)
+			return submit();
 		const std::shared_ptr<Session> self = shared_from_this();
 		asio::async_read(socket_, buffer_, asio::transfer_exactly(content_length - request_body_.size()),
 			[self](const asio::error_code& read_error, std::size_t) {

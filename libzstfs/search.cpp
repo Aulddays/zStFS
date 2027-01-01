@@ -25,8 +25,18 @@ using Synonym = CharSeq;
 using Segment = std::vector<Synonym>;
 using FieldSegments = std::vector<Segment>;
 
+// Search data hierarchy:
+// field:   a searchable part of a symbol, currently code or name.
+// segment: a piece cut from a field: consecutive letters form one segment,
+//          consecutive digits form one segment, and each HanZi is one segment.
+//          Matching enters a segment at its first char and then follows its prefix.
+// synonym: alternative spellings stored in one HanZi segment: synonym 0 is the
+//          HanZi itself, synonym 1 is its first pinyin, and ids >= 2 are extra
+//          polyphonic readings. Non-HanZi segments have only their original text.
+
 // Decode UTF-8 into code points (strict for queries, lenient for stored
-// fields); ASCII A-Z are lowercased in place.
+// fields). Full-width ASCII is folded to half-width and A-Z are lowercased
+// before callers build segments.
 bool DecodeUtf8(const std::string &text, bool strict, std::vector<uint32_t> *out)
 {
 	out->clear();
@@ -115,6 +125,11 @@ bool DecodeUtf8(const std::string &text, bool strict, std::vector<uint32_t> *out
 			++i;
 			continue;
 		}
+
+		if (code == 0x3000)
+			code = ' ';
+		else if (code >= 0xFF01 && code <= 0xFF5E)
+			code -= 0xFEE0;
 
 		if (code >= 'A' && code <= 'Z')
 			code += 0x20;
@@ -311,23 +326,32 @@ void CollectIndexChars(const std::vector<FieldSegments> &fields, std::set<uint32
 	}
 }
 
-// One DP position: field / segment / synonym / char offset.
-struct Node
+// One DP path: current Hit coordinate, path history and the current run of
+// continuous transitions. used[] is embedded because query length is at most 64.
+struct ScoreState
 {
-	int field;
-	int segment;
-	int synonym;
-	int pos;
+	uint32_t coord;
+	uint8_t used_count;
+	uint8_t continuous_streak;
+	uint8_t has_continuous;
+	uint16_t used[64];
 
-	bool operator<(const Node &other) const
+	bool operator<(const ScoreState &other) const
 	{
-		if (field != other.field)
-			return field < other.field;
-		if (segment != other.segment)
-			return segment < other.segment;
-		if (synonym != other.synonym)
-			return synonym < other.synonym;
-		return pos < other.pos;
+		if (coord != other.coord)
+			return coord < other.coord;
+		if (used_count != other.used_count)
+			return used_count < other.used_count;
+		if (continuous_streak != other.continuous_streak)
+			return continuous_streak < other.continuous_streak;
+		if (has_continuous != other.has_continuous)
+			return has_continuous < other.has_continuous;
+		for (int i = 0; i < used_count; ++i)
+		{
+			if (used[i] != other.used[i])
+				return used[i] < other.used[i];
+		}
+		return false;
 	}
 };
 
@@ -358,8 +382,8 @@ bool SearchEngine::FieldsForProfile(const std::string &profile, std::vector<std:
 	if (profile != "CNA")
 		return false;
 	fields->clear();
-	fields->push_back("code");
 	fields->push_back("name");
+	fields->push_back("code");
 	return true;
 }
 
@@ -485,98 +509,201 @@ int SearchEngine::Score(const std::vector<uint32_t> &query_chars, const Symbol &
 	if (query_chars.empty() || fields_.empty())
 		return -1;
 
+	// Pack every source char position into one uint32 coordinate:
+	// field(4) | segment(12) | synonym(4) | pos(12).
+	// This keeps DP state small and ordered: A is coord + 1, while coord >> 16
+	// is the field+segment key used by the no-reentry history.
+	const uint32_t kPosBits = 12;
+	const uint32_t kSynBits = 4;
+	const uint32_t kSegBits = 12;
+	const uint32_t kPosMask = (1u << kPosBits) - 1;
+	const uint32_t kSynMask = (1u << kSynBits) - 1;
+	const uint32_t kSegMask = (1u << kSegBits) - 1;
+
+	// A source char position matching a query char; traversal keeps coords sorted.
+	struct Hit
+	{
+		uint32_t coord;
+		bool last;  // this position is the synonym's last char
+	};
+
+	std::set<uint32_t> query_set(query_chars.begin(), query_chars.end());
 	std::vector<FieldSegments> fields;
 	BuildSymbolFields(symbol, fields_, &fields);
 	const int field_count = static_cast<int>(fields.size());
 
-	// Init query char 0 on a synonym head: segment-0 head +5, other head +1;
-	// a one-char synonym completes immediately (+1); field bonus +(n-1-f).
-	std::map<Node, int> dp;
-	const uint32_t first_char = query_chars[0];
-	for (int f = 0; f < field_count; ++f)
+	std::map<uint32_t, std::vector<Hit> > hits_by_char;
+	for (int f = 0; f < field_count && f < 16; ++f)  // skip: field is 4 bits
 	{
-		for (size_t s = 0; s < fields[f].size(); ++s)
+		const FieldSegments &segments = fields[f];
+		for (size_t s = 0; s < segments.size() && s <= kSegMask; ++s)  // 12-bit segment
 		{
-			const Segment &segment = fields[f][s];
-			for (size_t y = 0; y < segment.size(); ++y)
+			const Segment &segment = segments[s];
+			for (size_t y = 0; y < segment.size() && y <= kSynMask; ++y)  // 4-bit synonym
 			{
 				const Synonym &synonym = segment[y];
-				if (synonym.empty() || synonym[0] != first_char)
-					continue;
-				int score = (s == 0) ? 5 : 1;
-				if (synonym.size() == 1)
-					score += 1;
-				score += field_count - 1 - f;
-				Node node = {f, static_cast<int>(s), static_cast<int>(y), 0};
-				std::map<Node, int>::iterator found = dp.find(node);
-				if (found == dp.end() || score > found->second)
-					dp[node] = score;
+				for (size_t p = 0; p < synonym.size() && p <= kPosMask; ++p)  // 12-bit pos
+				{
+					if (query_set.find(synonym[p]) == query_set.end())
+						continue;
+					uint32_t coord =
+						(static_cast<uint32_t>(f) << (kSegBits + kSynBits + kPosBits)) |
+						(static_cast<uint32_t>(s) << (kSynBits + kPosBits)) |
+						(static_cast<uint32_t>(y) << kPosBits) |
+						static_cast<uint32_t>(p);
+					Hit hit = {coord, p + 1 == synonym.size()};
+					hits_by_char[synonym[p]].push_back(hit);
+				}
 			}
 		}
 	}
 
-	// Each later query char takes one legal transition:
-	// A) next char inside the same synonym: +2, plus +1 on its last char;
-	// B) any synonym head: adjacent next segment in the same field +3,
-	//    segment-0 head +5, other head +1; one-char synonym adds +1.
-	// Paths with no transition die; equal nodes keep the max score.
+	// Init query[0] on synonym heads; record the entered segment in used[].
+	// Segment 0 scores +4, otherwise +1; one-char synonym +1; earlier field +bonus.
+	std::map<ScoreState, int> dp;
+	std::map<uint32_t, std::vector<Hit> >::const_iterator first_hits =
+		hits_by_char.find(query_chars[0]);
+	if (first_hits != hits_by_char.end())
+	{
+		const std::vector<Hit> &heads = first_hits->second;
+		for (size_t i = 0; i < heads.size(); ++i)
+		{
+			const Hit &hit = heads[i];
+			if ((hit.coord & kPosMask) != 0)
+				continue;
+			const uint32_t f = hit.coord >> (kSegBits + kSynBits + kPosBits);
+			const uint32_t s = (hit.coord >> (kSynBits + kPosBits)) & kSegMask;
+			const uint32_t y = (hit.coord >> kPosBits) & kSynMask;
+			int score = (s == 0) ? 4 : 1;
+			if (s == 0 && y >= 2)
+				--score;  // extra polyphonic reading: +4 becomes +3
+			if (hit.last)
+				score += 1;
+			score += field_count - 1 - static_cast<int>(f);
+			ScoreState state = {};
+			state.coord = hit.coord;
+			state.used_count = 1;
+			state.used[0] = static_cast<uint16_t>(hit.coord >> (kSynBits + kPosBits));
+			dp[state] = score;
+		}
+	}
+
+	// For each later query char, A continues in the same synonym and B enters
+	// an unused synonym head. Paths with no transition die; equal states keep max score.
 	for (size_t qi = 1; qi < query_chars.size(); ++qi)
 	{
-		const uint32_t query_char = query_chars[qi];
-		std::map<Node, int> next_dp;
+		std::map<uint32_t, std::vector<Hit> >::const_iterator char_hits =
+			hits_by_char.find(query_chars[qi]);
+		if (char_hits == hits_by_char.end())
+			return -1;
+		const std::vector<Hit> &hits = char_hits->second;
 
-		for (std::map<Node, int>::const_iterator it = dp.begin();
+		std::map<ScoreState, int> next_dp;
+		for (std::map<ScoreState, int>::const_iterator it = dp.begin();
 		it != dp.end(); ++it)
 		{
-			const Node &prev = it->first;
+			const ScoreState &prev = it->first;
 			const int prev_score = it->second;
-			const Synonym &prev_synonym =
-				fields[prev.field][prev.segment][prev.synonym];
 
-			if (prev.pos + 1 < static_cast<int>(prev_synonym.size()) &&
-			prev_synonym[static_cast<size_t>(prev.pos + 1)] == query_char)
+			// A: next position in this synonym is coord + 1.
+			if ((prev.coord & kPosMask) != kPosMask)
 			{
-				int new_pos = prev.pos + 1;
-				int added = 2;
-				if (new_pos == static_cast<int>(prev_synonym.size()) - 1)
-					added += 1;
-				Node node = {prev.field, prev.segment, prev.synonym, new_pos};
-				int value = prev_score + added;
-				std::map<Node, int>::iterator found = next_dp.find(node);
-				if (found == next_dp.end() || value > found->second)
-					next_dp[node] = value;
+				const uint32_t expected = prev.coord + 1;
+				std::vector<Hit>::const_iterator ait = std::lower_bound(
+					hits.begin(), hits.end(), expected,
+					[](const Hit &hit, uint32_t coord) { return hit.coord < coord; });
+				if (ait != hits.end() && ait->coord == expected)
+				{
+					ScoreState state = prev;
+					state.coord = expected;
+					state.continuous_streak =
+						static_cast<uint8_t>(prev.continuous_streak + 1);
+					state.has_continuous = 1;
+					// The second consecutive A/+3 transition gets +1, the third +2...
+					int streak_bonus = state.continuous_streak >= 2 ?
+						state.continuous_streak - 1 : 0;
+					int value = prev_score + 2 + (ait->last ? 1 : 0) + streak_bonus;
+					std::map<ScoreState, int>::iterator found = next_dp.find(state);
+					if (found == next_dp.end() || value > found->second)
+						next_dp[state] = value;
+				}
 			}
 
-			for (int f = 0; f < field_count; ++f)
+			// B: reject a head whose field+segment is already in this path.
+			const uint32_t prev_field =
+				prev.coord >> (kSegBits + kSynBits + kPosBits);
+			const uint32_t prev_seg =
+				(prev.coord >> (kSynBits + kPosBits)) & kSegMask;
+			for (size_t hi = 0; hi < hits.size(); ++hi)
 			{
-				for (size_t s = 0; s < fields[f].size(); ++s)
+				const Hit &hit = hits[hi];
+				if ((hit.coord & kPosMask) != 0)
+					continue;
+				const uint16_t seg_key =
+					static_cast<uint16_t>(hit.coord >> (kSynBits + kPosBits));
+				const uint32_t field =
+					hit.coord >> (kSegBits + kSynBits + kPosBits);
+				const uint32_t seg =
+					(hit.coord >> (kSynBits + kPosBits)) & kSegMask;
+				const uint32_t syn = (hit.coord >> kPosBits) & kSynMask;
+				bool already_used = false;
+				// A later segment-0 restart in the first field scores +2;
+				// after a field switch it uses the ordinary +1 restart score.
+				bool entered_other_field = false;
+				for (int ui = 0; ui < prev.used_count; ++ui)
 				{
-					const Segment &segment = fields[f][s];
-					for (size_t y = 0; y < segment.size(); ++y)
-					{
-						const Synonym &synonym = segment[y];
-						if (synonym.empty() || synonym[0] != query_char)
-							continue;
-
-						int added;
-						if (f == prev.field &&
-						static_cast<int>(s) == prev.segment + 1)
-							added = 3;
-						else if (s == 0)
-							added = 5;
-						else
-							added = 1;
-						if (synonym.size() == 1)
-							added += 1;
-
-						Node node = {f, static_cast<int>(s),
-							static_cast<int>(y), 0};
-						int value = prev_score + added;
-						std::map<Node, int>::iterator found = next_dp.find(node);
-						if (found == next_dp.end() || value > found->second)
-							next_dp[node] = value;
-					}
+					if (prev.used[ui] == seg_key)
+						already_used = true;
+					if ((prev.used[ui] >> kSegBits) != field)
+						entered_other_field = true;
 				}
+				if (already_used)
+					continue;
+
+				bool adjacent_segment =
+					field == prev_field && seg == prev_seg + 1;
+				uint8_t next_streak = adjacent_segment ?
+					static_cast<uint8_t>(prev.continuous_streak + 1) : 0;
+				int added;
+				if (adjacent_segment)
+				{
+					added = 3;
+					if (syn >= 2)
+						--added;  // extra polyphonic reading: +3 becomes +2
+					if (next_streak >= 2)
+						added += next_streak - 1;  // consecutive chain bonus
+				}
+				else if (seg == 0 && !entered_other_field)
+				{
+					// Query[0] gets +4 in initialization. A later query char
+					// restarting at segment 0 is a backward/non-adjacent jump.
+					added = 2;
+					if (syn >= 2)
+						--added;  // extra polyphonic reading: +2 becomes +1
+				}
+				else
+					added = 1;  // includes entering a segment in a later field
+				if (hit.last)
+					added += 1;
+
+				ScoreState state = prev;
+				state.coord = hit.coord;
+				state.continuous_streak = next_streak;
+				if (adjacent_segment)
+					state.has_continuous = 1;
+				int insert_at = 0;
+				while (insert_at < state.used_count &&
+				state.used[insert_at] < seg_key)
+					++insert_at;
+				for (int mv = state.used_count; mv > insert_at; --mv)
+					state.used[mv] = state.used[mv - 1];
+				state.used[insert_at] = seg_key;
+				++state.used_count;
+
+				int value = prev_score + added;
+				std::map<ScoreState, int>::iterator found = next_dp.find(state);
+				if (found == next_dp.end() || value > found->second)
+					next_dp[state] = value;
 			}
 		}
 
@@ -586,9 +713,13 @@ int SearchEngine::Score(const std::vector<uint32_t> &query_chars, const Symbol &
 	}
 
 	int best = -1;
-	for (std::map<Node, int>::const_iterator it = dp.begin();
+	for (std::map<ScoreState, int>::const_iterator it = dp.begin();
 	it != dp.end(); ++it)
 	{
+		// A multi-char query must contain at least one continuous consumption:
+		// consecutive chars in one synonym, or a B move to an adjacent segment.
+		if (query_chars.size() > 1 && !it->first.has_continuous)
+			continue;
 		if (it->second > best)
 			best = it->second;
 	}
